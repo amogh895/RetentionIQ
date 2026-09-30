@@ -1,0 +1,236 @@
+{
+  "project_name": "RetentionIQ",
+  "dataset": "IBM Telco Customer Churn",
+  "sample_size_total": 7043,
+  "train_samples": 5634,
+  "test_samples": 1409,
+  "baseline_churn_rate": 0.2653698707936959,
+  "test_churn_rate": 0.2654364797728886,
+  "statistical_tests": {
+    "contract_test": {
+      "chi2": 1153.9716611093477,
+      "p_value": 6.147585925549192e-253,
+      "odds_ratio": 10.29062473688642,
+      "ci_95": [
+        8.833738470815936,
+        11.987784993326544
+      ],
+      "m2m_churn_rate": 0.4270967741935484,
+      "long_term_churn_rate": 0.06755050505050506
+    },
+    "tenure_test": {
+      "u_stat": 7154668.0,
+      "p_value": 2.419635517951866e-208,
+      "rank_biserial_effect": -0.4797343510572578,
+      "median_retained": 38.0,
+      "median_churn": 10.0
+    },
+    "monthly_charges_test": {
+      "u_stat": 3667080.5,
+      "p_value": 3.311627651988584e-54,
+      "rank_biserial_effect": 0.24157137914125093,
+      "median_retained": 64.42500000000001,
+      "median_churn": 79.65
+    }
+  },
+  "cv_results": {
+    "Logistic Regression": {
+      "cv_roc_auc_mean": 0.8459163453501519,
+      "cv_roc_auc_std": 0.012321573764837517,
+      "cv_pr_auc_mean": 0.6617852008093512,
+      "cv_pr_auc_std": 0.019498533645494677,
+      "cv_bal_acc_mean": 0.7191740954779176,
+      "cv_brier_mean": 0.13513775008032528
+    },
+    "Random Forest": {
+      "cv_roc_auc_mean": 0.8451619809949733,
+      "cv_roc_auc_std": 0.011688840667193383,
+      "cv_pr_auc_mean": 0.660099067873172,
+      "cv_pr_auc_std": 0.021551569045674505,
+      "cv_bal_acc_mean": 0.7026395365086812,
+      "cv_brier_mean": 0.13551040230963576
+    },
+    "XGBoost": {
+      "cv_roc_auc_mean": 0.8468369081047173,
+      "cv_roc_auc_std": 0.011665180261423373,
+      "cv_pr_auc_mean": 0.6638197106631634,
+      "cv_pr_auc_std": 0.0215738410799897,
+      "cv_bal_acc_mean": 0.7098382938875027,
+      "cv_brier_mean": 0.1345464289188385
+    },
+    "LightGBM": {
+      "cv_roc_auc_mean": 0.842972026790941,
+      "cv_roc_auc_std": 0.012460336917736146,
+      "cv_pr_auc_mean": 0.6563769050094356,
+      "cv_pr_auc_std": 0.020536579543072385,
+      "cv_bal_acc_mean": 0.7071814350940054,
+      "cv_brier_mean": 0.13656818265181617
+    }
+  },
+  "test_evaluations": {
+    "Logistic Regression": {
+      "roc_auc": 0.8424681598594642,
+      "pr_auc": 0.6367661721284317,
+      "brier_score": 0.1378352985783447,
+      "balanced_accuracy": 0.7227440646877987,
+      "tn": 926,
+      "fp": 109,
+      "fn": 168,
+      "tp": 206
+    },
+    "Random Forest": {
+      "roc_auc": 0.8445529463432275,
+      "pr_auc": 0.6573173535793541,
+      "brier_score": 0.13593116999516672,
+      "balanced_accuracy": 0.7144307525381695,
+      "tn": 942,
+      "fp": 93,
+      "fn": 180,
+      "tp": 194
+    },
+    "XGBoost": {
+      "roc_auc": 0.8462411842207238,
+      "pr_auc": 0.6625615522711051,
+      "brier_score": 0.13545498251914978,
+      "balanced_accuracy": 0.707521506626366,
+      "tn": 936,
+      "fp": 99,
+      "fn": 183,
+      "tp": 191
+    },
+    "LightGBM": {
+      "roc_auc": 0.8421013201064352,
+      "pr_auc": 0.6547853616069408,
+      "brier_score": 0.13714772033519937,
+      "balanced_accuracy": 0.712419592342866,
+      "tn": 924,
+      "fp": 111,
+      "fn": 175,
+      "tp": 199
+    }
+  },
+  "best_model": "LightGBM",
+  "decile_lift_summary": [
+    {
+      "decile": "D1",
+      "customers": 141,
+      "churners": 108,
+      "churn_rate": 0.7659574468085106,
+      "capture_pct": 0.2887700534759358,
+      "lift": 2.885652520195699,
+      "cum_churners": 108,
+      "cum_gains_pct": 28.87700534759358,
+      "cum_customers_pct": 10.0
+    },
+    {
+      "decile": "D2",
+      "customers": 141,
+      "churners": 79,
+      "churn_rate": 0.5602836879432624,
+      "capture_pct": 0.21122994652406418,
+      "lift": 2.1108013805135206,
+      "cum_churners": 187,
+      "cum_gains_pct": 50.0,
+      "cum_customers_pct": 20.0
+    },
+    {
+      "decile": "D3",
+      "customers": 141,
+      "churners": 52,
+      "churn_rate": 0.36879432624113473,
+      "capture_pct": 0.13903743315508021,
+      "lift": 1.3893882504645958,
+      "cum_churners": 239,
+      "cum_gains_pct": 63.903743315508024,
+      "cum_customers_pct": 30.0
+    },
+    {
+      "decile": "D4",
+      "customers": 141,
+      "churners": 56,
+      "churn_rate": 0.3971631205673759,
+      "capture_pct": 0.1497326203208556,
+      "lift": 1.4962642697311033,
+      "cum_churners": 295,
+      "cum_gains_pct": 78.87700534759358,
+      "cum_customers_pct": 40.0
+    },
+    {
+      "decile": "D5",
+      "customers": 141,
+      "churners": 34,
+      "churn_rate": 0.24113475177304963,
+      "capture_pct": 0.09090909090909091,
+      "lift": 0.9084461637653126,
+      "cum_churners": 329,
+      "cum_gains_pct": 87.96791443850267,
+      "cum_customers_pct": 50.0
+    },
+    {
+      "decile": "D6",
+      "customers": 140,
+      "churners": 21,
+      "churn_rate": 0.15,
+      "capture_pct": 0.05614973262032086,
+      "lift": 0.5651069518716577,
+      "cum_churners": 350,
+      "cum_gains_pct": 93.58288770053476,
+      "cum_customers_pct": 60.0
+    },
+    {
+      "decile": "D7",
+      "customers": 141,
+      "churners": 11,
+      "churn_rate": 0.07801418439716312,
+      "capture_pct": 0.029411764705882353,
+      "lift": 0.29390905298289527,
+      "cum_churners": 361,
+      "cum_gains_pct": 96.52406417112299,
+      "cum_customers_pct": 70.0
+    },
+    {
+      "decile": "D8",
+      "customers": 141,
+      "churners": 10,
+      "churn_rate": 0.07092198581560284,
+      "capture_pct": 0.026737967914438502,
+      "lift": 0.26719004816626846,
+      "cum_churners": 371,
+      "cum_gains_pct": 99.19786096256684,
+      "cum_customers_pct": 80.0
+    },
+    {
+      "decile": "D9",
+      "customers": 141,
+      "churners": 2,
+      "churn_rate": 0.014184397163120567,
+      "capture_pct": 0.0053475935828877,
+      "lift": 0.05343800963325369,
+      "cum_churners": 373,
+      "cum_gains_pct": 99.73262032085562,
+      "cum_customers_pct": 90.0
+    },
+    {
+      "decile": "D10",
+      "customers": 141,
+      "churners": 1,
+      "churn_rate": 0.0070921985815602835,
+      "capture_pct": 0.00267379679144385,
+      "lift": 0.026719004816626844,
+      "cum_churners": 374,
+      "cum_gains_pct": 100.0,
+      "cum_customers_pct": 100.0
+    }
+  ],
+  "decision_optimization": {
+    "optimal_threshold": 0.20999999999999996,
+    "optimal_savings": 59602.5,
+    "naive_threshold": 0.5,
+    "naive_savings": 43492.5,
+    "refinement_gain": 16110.0,
+    "optimal_recall": 0.8529411764705882,
+    "optimal_precision": 0.4984375,
+    "naive_recall": 0.5320855614973262,
+    "naive_precision": 0.6419354838709678
+  }
+}
