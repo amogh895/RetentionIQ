@@ -1,10 +1,41 @@
 import type {
+  AuthUser,
   CampaignItem,
+  IntegrationEventItem,
+  ModelRegistryItem,
+  MonitoringReport,
   OverviewResponse,
   PredictionResponse,
   SimulationResponse,
   WorkflowItem,
 } from './types';
+
+const TOKEN_KEY = 'retentioniq_access_token';
+let sessionExpiredHandler: (() => void) | null = null;
+const responseCache = new Map<string, { expiresAt: number; data: unknown }>();
+
+export function setSessionExpiredHandler(cb: () => void) {
+  sessionExpiredHandler = cb;
+}
+
+export function getStoredToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  return window.localStorage.getItem(TOKEN_KEY);
+}
+
+export function setStoredToken(token: string | null) {
+  if (typeof window === 'undefined') return;
+  if (token) {
+    window.localStorage.setItem(TOKEN_KEY, token);
+  } else {
+    window.localStorage.removeItem(TOKEN_KEY);
+  }
+  responseCache.clear();
+}
+
+export function invalidateApiCache() {
+  responseCache.clear();
+}
 
 function getBaseUrl(): string {
   if (process.env.NEXT_PUBLIC_API_URL) return process.env.NEXT_PUBLIC_API_URL;
@@ -14,8 +45,26 @@ function getBaseUrl(): string {
   return '';
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const res = await fetch(`${getBaseUrl()}${path}`, options);
+async function request<T>(path: string, options: RequestInit = {}, cacheTtlMs = 0): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
+  if (method === 'GET' && cacheTtlMs > 0) {
+    const hit = responseCache.get(path);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.data as T;
+    }
+  }
+
+  const token = getStoredToken();
+  const headers = new Headers(options.headers || {});
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const res = await fetch(`${getBaseUrl()}${path}`, { ...options, headers });
+  if (res.status === 401 && !path.startsWith('/api/v1/auth/login') && !path.startsWith('/api/v1/auth/register')) {
+    setStoredToken(null);
+    if (sessionExpiredHandler) sessionExpiredHandler();
+  }
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     try {
@@ -26,42 +75,68 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     }
     throw new Error(msg);
   }
-  return res.json();
+  const data = (await res.json()) as T;
+  if (method === 'GET' && cacheTtlMs > 0) {
+    responseCache.set(path, { expiresAt: Date.now() + cacheTtlMs, data });
+  } else if (method !== 'GET') {
+    responseCache.clear();
+  }
+  return data;
 }
 
 export const api = {
   health: () =>
+    request<{ status: string; database: string; service: string; api_version: string }>('/api/v1/health'),
+
+  register: (payload: {
+    email: string;
+    password: string;
+    full_name: string;
+    organization_name: string;
+    industry: string;
+  }) =>
+    request<{ access_token: string; token_type: string; user: AuthUser }>('/api/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  login: (payload: { email: string; password: string; org_id?: number }) =>
+    request<{ access_token: string; token_type: string; user: AuthUser }>('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  me: () =>
     request<{
-      status: string;
-      dataset_name: string;
-      industry: string;
-      best_model: string;
-      dataset_records: number;
-      holdout_records: number;
-      is_custom_dataset: boolean;
-      has_ground_truth: boolean;
-    }>('/api/health'),
+      user: AuthUser;
+      organizations: Array<{ org_id: number; name: string; industry: string; role: string }>;
+    }>('/api/v1/auth/me'),
 
   overview: (modelName?: string) =>
     request<OverviewResponse>(
-      modelName ? `/api/overview?model_name=${encodeURIComponent(modelName)}` : '/api/overview'
+      modelName ? `/api/v1/overview?model_name=${encodeURIComponent(modelName)}` : '/api/v1/overview',
+      {},
+      10000
     ),
 
-  uploadDataset: (file: File, industry: string) => {
+  uploadDataset: (file: File, industry: string, retrainMode = 'evaluate_only') => {
     const form = new FormData();
     form.append('file', file);
     form.append('industry', industry);
-    return request<OverviewResponse>('/api/dataset/upload', { method: 'POST', body: form });
+    form.append('retrain_mode', retrainMode);
+    return request<OverviewResponse>('/api/v1/dataset/upload', { method: 'POST', body: form });
   },
 
   loadIndustrySample: (industry: string) =>
-    request<OverviewResponse>('/api/dataset/sample', {
+    request<OverviewResponse>('/api/v1/dataset/sample', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ industry }),
     }),
 
-  resetDataset: () => request<OverviewResponse>('/api/dataset/reset', { method: 'POST' }),
+  resetDataset: () => request<OverviewResponse>('/api/v1/dataset/reset', { method: 'POST' }),
 
   ingestionHistory: () =>
     request<
@@ -76,17 +151,17 @@ export const api = {
         baseline_churn_rate: number;
         created_at: string;
       }>
-    >('/api/dataset/history'),
+    >('/api/v1/dataset/history'),
 
   predict: (payload: Record<string, unknown>) =>
-    request<PredictionResponse>('/api/predict', {
+    request<PredictionResponse>('/api/v1/predict', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
 
   simulate: (payload: Record<string, unknown>) =>
-    request<SimulationResponse>('/api/simulate-threshold', {
+    request<SimulationResponse>('/api/v1/simulate-threshold', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -104,7 +179,7 @@ export const api = {
       total_pages: number;
       active_model: string;
       items: import('./types').CustomerRecord[];
-    }>(`/api/customers?${qs.toString()}`);
+    }>(`/api/v1/customers?${qs.toString()}`);
   },
 
   batchPredict: (file: File, modelName?: string, threshold = 0.21) => {
@@ -121,13 +196,24 @@ export const api = {
       };
       top_at_risk: Array<Record<string, unknown>>;
       csv_content: string;
-    }>('/api/batch-predict', { method: 'POST', body: form });
+    }>('/api/v1/batch-predict', { method: 'POST', body: form });
   },
 
-  campaigns: () => request<CampaignItem[]>('/api/campaigns'),
+  mlopsRegistry: () => request<ModelRegistryItem[]>('/api/v1/mlops/registry'),
+  mlopsMonitoring: () => request<MonitoringReport>('/api/v1/mlops/monitoring'),
+  promoteChallenger: () =>
+    request<{ promoted_version: number; overview: OverviewResponse }>('/api/v1/mlops/promote-challenger', {
+      method: 'POST',
+    }),
+  rollbackModel: (versionId: number) =>
+    request<{ id: number; version: number; model_name: string; stage: string }>(
+      `/api/v1/mlops/rollback/${versionId}`,
+      { method: 'POST' }
+    ),
 
+  campaigns: () => request<CampaignItem[]>('/api/v1/campaigns'),
   createCampaign: (payload: { name: string; target_segment: string; offer_type: string; budget: number }) =>
-    request<CampaignItem>('/api/campaigns', {
+    request<CampaignItem>('/api/v1/campaigns', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -144,10 +230,10 @@ export const api = {
         retention_success_rate_pct: number;
       };
       items: WorkflowItem[];
-    }>('/api/workflows'),
+    }>('/api/v1/workflows'),
 
   generateWorkflow: (customerId: string) =>
-    request<WorkflowItem>(`/api/workflows/generate/${encodeURIComponent(customerId)}`, {
+    request<WorkflowItem>(`/api/v1/workflows/generate/${encodeURIComponent(customerId)}`, {
       method: 'POST',
     }),
 
@@ -157,16 +243,18 @@ export const api = {
     edited_subject?: string,
     edited_message?: string
   ) =>
-    request<WorkflowItem>(`/api/workflows/${workflowId}/decision`, {
+    request<WorkflowItem>(`/api/v1/workflows/${workflowId}/decision`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision, edited_subject, edited_message }),
     }),
 
   updateWorkflowOutcome: (workflowId: number, outcome: 'retained' | 'churned') =>
-    request<WorkflowItem>(`/api/workflows/${workflowId}/outcome`, {
+    request<WorkflowItem>(`/api/v1/workflows/${workflowId}/outcome`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ outcome }),
     }),
+
+  integrationEvents: () => request<IntegrationEventItem[]>('/api/v1/integrations/events'),
 };

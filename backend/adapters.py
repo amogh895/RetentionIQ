@@ -7,6 +7,44 @@ import pandas as pd
 
 SUPPORTED_INDUSTRIES = ["Telecom", "SaaS", "E-commerce", "Banking", "EdTech"]
 
+INDUSTRY_CONTRACTS: Dict[str, Dict[str, Any]] = {
+    "Telecom": {
+        "required_fields": ["tenure", "Contract", "PaymentMethod", "MonthlyCharges"],
+        "recommended_fields": ["InternetService", "OnlineSecurity", "TechSupport", "TotalCharges"],
+        "min_tenure": 0,
+        "max_tenure": 120,
+        "model_compatibility": "Native IBM Telco baseline; retrain recommended for new carriers.",
+    },
+    "SaaS": {
+        "required_fields": ["tenure", "Contract", "PaymentMethod", "MonthlyCharges"],
+        "recommended_fields": ["OnlineSecurity", "OnlineBackup", "TechSupport", "TotalCharges"],
+        "min_tenure": 0,
+        "max_tenure": 120,
+        "model_compatibility": "Requires labeled SaaS cohort retraining; Telecom weights are not assumed valid.",
+    },
+    "E-commerce": {
+        "required_fields": ["tenure", "Contract", "PaymentMethod", "MonthlyCharges"],
+        "recommended_fields": ["DeviceProtection", "TechSupport", "TotalCharges"],
+        "min_tenure": 0,
+        "max_tenure": 120,
+        "model_compatibility": "Requires labeled E-commerce cohort retraining for purchase-cadence calibration.",
+    },
+    "Banking": {
+        "required_fields": ["tenure", "Contract", "PaymentMethod", "MonthlyCharges"],
+        "recommended_fields": ["OnlineSecurity", "TechSupport", "TotalCharges"],
+        "min_tenure": 0,
+        "max_tenure": 240,
+        "model_compatibility": "Requires labeled Banking cohort retraining due to regulatory & product tenure differences.",
+    },
+    "EdTech": {
+        "required_fields": ["tenure", "Contract", "PaymentMethod", "MonthlyCharges"],
+        "recommended_fields": ["DeviceProtection", "TechSupport", "TotalCharges"],
+        "min_tenure": 0,
+        "max_tenure": 120,
+        "model_compatibility": "Requires labeled EdTech cohort retraining for semester/cohort seasonality.",
+    },
+}
+
 INDUSTRY_COLUMN_ALIASES: Dict[str, Dict[str, str]] = {
     "Telecom": {},
     "SaaS": {
@@ -181,14 +219,29 @@ def adapt_industry_dataframe(
         blank_tc = int((df["TotalCharges"].astype(str).str.strip().isin(["", "nan", "None"])).sum())
         missing_imputed += blank_tc
 
+    # Industry-specific range and feature validation
+    contract = INDUSTRY_CONTRACTS.get(industry, INDUSTRY_CONTRACTS["Telecom"])
+    tenure_num = pd.to_numeric(df["tenure"], errors="coerce")
+    monthly_num = pd.to_numeric(df["MonthlyCharges"], errors="coerce")
+    invalid_tenure = int(((tenure_num < contract["min_tenure"]) | (tenure_num > contract["max_tenure"]) | tenure_num.isna()).sum())
+    invalid_charges = int(((monthly_num <= 0) | monthly_num.isna()).sum())
+    if invalid_tenure > 0:
+        df["tenure"] = tenure_num.fillna(0).clip(contract["min_tenure"], contract["max_tenure"]).astype(int)
+    if invalid_charges > 0:
+        median_charge = float(monthly_num.dropna().median()) if not monthly_num.dropna().empty else 50.0
+        df["MonthlyCharges"] = monthly_num.fillna(median_charge).clip(lower=1.0)
+
     quality_report = {
         "industry": industry,
         "initial_rows": initial_rows,
         "clean_rows": len(df),
         "duplicates_removed": dup_count,
-        "missing_imputed": missing_imputed,
+        "missing_imputed": missing_imputed + invalid_tenure + invalid_charges,
+        "invalid_tenure_fixed": invalid_tenure,
+        "invalid_charges_fixed": invalid_charges,
         "mapped_columns": mapped_cols,
         "has_churn_labels": ("Churn" in df.columns) or ("churn_label" in df.columns),
+        "compatibility_note": contract["model_compatibility"],
     }
     return df, quality_report
 

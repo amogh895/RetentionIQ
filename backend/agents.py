@@ -1,12 +1,41 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from typing import Any, Dict, List, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, Field
+
+INJECTION_PATTERNS = [
+    re.compile(r"ignore\s+(all\s+)?previous\s+instructions", re.IGNORECASE),
+    re.compile(r"<\s*\|?\s*(system|im_start|im_end)\s*\|?\s*>", re.IGNORECASE),
+    re.compile(r"(system|assistant)\s*:\s*", re.IGNORECASE),
+]
+
+
+def sanitize_untrusted_text(value: str, max_len: int = 160) -> str:
+    """Strip prompt-injection patterns and control characters from untrusted customer fields."""
+    text = str(value or "")
+    for pat in INJECTION_PATTERNS:
+        text = pat.sub("[sanitized]", text)
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", text).strip()
+    return text[:max_len]
+
+
+class AgentWorkflowOutput(BaseModel):
+    risk_summary: str = Field(min_length=10)
+    recommended_strategy: str = Field(min_length=10)
+    draft_subject: str = Field(min_length=5, max_length=255)
+    draft_message: str = Field(min_length=20)
+    n8n_payload_json: str = Field(min_length=2)
+    idempotency_key: str = Field(min_length=16)
+    agent_trace: List[str]
 
 
 class RetentionAgentState(TypedDict, total=False):
+    org_id: int
     customer_id: str
     industry: str
     churn_probability: float
@@ -25,39 +54,46 @@ class RetentionAgentState(TypedDict, total=False):
     draft_subject: str
     draft_message: str
     n8n_payload_json: str
+    idempotency_key: str
     agent_trace: List[str]
+    authorized_tools: List[str]
 
 
 def _supervisor_node(state: RetentionAgentState) -> RetentionAgentState:
+    cid = sanitize_untrusted_text(state["customer_id"], 64)
+    ind = sanitize_untrusted_text(state["industry"], 40)
     trace = list(state.get("agent_trace", []))
     trace.append(
-        f"Supervisor Agent: Routed customer {state['customer_id']} ({state['industry']}) for multi-agent retention triage."
+        f"Supervisor Agent: Routed customer {cid} ({ind}) with read-only drafting tools; external execution requires human approval."
     )
-    return {"agent_trace": trace}
+    return {
+        "customer_id": cid,
+        "industry": ind,
+        "authorized_tools": ["read_risk_profile", "draft_email", "prepare_crm_payload"],
+        "agent_trace": trace,
+    }
 
 
 def _risk_analysis_node(state: RetentionAgentState) -> RetentionAgentState:
     prob_pct = round(state["churn_probability"] * 100.0, 1)
-    drivers_text = ", ".join(state.get("top_drivers", [])[:3]) or "Contract flexibility and recent billing pattern"
-    anomaly_note = (
-        " Behavioral anomaly detected compared to peer accounts."
-        if state.get("is_anomaly", 0) == 1
-        else ""
-    )
+    safe_drivers = [sanitize_untrusted_text(d, 80) for d in state.get("top_drivers", [])[:3]]
+    drivers_text = ", ".join(safe_drivers) or "Contract flexibility and recent billing pattern"
+    seg = sanitize_untrusted_text(state.get("segment_name", "At-Risk Account"), 80)
+    anomaly_note = " Behavioral anomaly detected compared to peer accounts." if state.get("is_anomaly", 0) == 1 else ""
     summary = (
-        f"Customer {state['customer_id']} in segment '{state['segment_name']}' carries a {prob_pct}% "
+        f"Customer {state['customer_id']} in segment '{seg}' carries a {prob_pct}% "
         f"cancellation risk with ${state['revenue_at_risk']:,.0f} in expected revenue at risk "
         f"(24-mo CLV: ${state['estimated_clv']:,.0f}). Primary drivers: {drivers_text}.{anomaly_note}"
     )
     trace = list(state.get("agent_trace", []))
-    trace.append("Risk Analysis Agent: Synthesized churn score, anomaly signal, CLV exposure, and explainable risk factors.")
+    trace.append("Risk Analysis Agent: Synthesized churn score, anomaly signal, CLV exposure, and sanitized risk factors.")
     return {"risk_summary": summary, "agent_trace": trace}
 
 
 def _retention_strategy_node(state: RetentionAgentState) -> RetentionAgentState:
     prob = state["churn_probability"]
-    contract = state.get("contract", "Month-to-month")
-    payment = state.get("payment_method", "")
+    contract = sanitize_untrusted_text(state.get("contract", "Month-to-month"), 40)
+    payment = sanitize_untrusted_text(state.get("payment_method", ""), 40)
     sec = int(state.get("security_count", 0))
 
     actions: List[str] = []
@@ -74,11 +110,14 @@ def _retention_strategy_node(state: RetentionAgentState) -> RetentionAgentState:
     strategy = f"{urgency}: " + "; ".join(actions) + "."
 
     trace = list(state.get("agent_trace", []))
-    trace.append("Retention Strategy Agent: Matched behavioral segment and uplift tier to optimal offer strategy.")
+    trace.append("Retention Strategy Agent: Matched behavioral segment and uplift tier to policy-compliant offer.")
     return {"recommended_strategy": strategy, "agent_trace": trace}
 
 
 def _communication_node(state: RetentionAgentState) -> RetentionAgentState:
+    if "draft_email" not in state.get("authorized_tools", []):
+        raise PermissionError("Communication Agent lacks 'draft_email' authorization.")
+
     cid = state["customer_id"]
     industry = state.get("industry", "Telecom")
     contract = state.get("contract", "Month-to-month")
@@ -100,25 +139,38 @@ def _communication_node(state: RetentionAgentState) -> RetentionAgentState:
     )
 
     trace = list(state.get("agent_trace", []))
-    trace.append("Communication Agent: Drafted personalized outreach email aligned with customer contract and value tier.")
+    trace.append("Communication Agent: Drafted personalized outreach email within approved offer guardrails.")
     return {"draft_subject": subject, "draft_message": body, "agent_trace": trace}
 
 
 def _workflow_prep_node(state: RetentionAgentState) -> RetentionAgentState:
+    if "prepare_crm_payload" not in state.get("authorized_tools", []):
+        raise PermissionError("Workflow Agent lacks 'prepare_crm_payload' authorization.")
+
+    idem_raw = f"{state.get('org_id', 1)}:{state['customer_id']}:{state.get('recommended_strategy', '')}"
+    idempotency_key = hashlib.sha256(idem_raw.encode("utf-8")).hexdigest()[:32]
+
     payload = {
         "n8n_webhook_event": "retentioniq.approved_intervention",
+        "idempotency_key": idempotency_key,
+        "org_id": int(state.get("org_id", 1)),
         "industry": state.get("industry", "Telecom"),
         "customer_id": state["customer_id"],
         "churn_probability": round(state["churn_probability"], 4),
         "revenue_at_risk_usd": round(state["revenue_at_risk"], 2),
-        "segment": state.get("segment_name", ""),
+        "segment": sanitize_untrusted_text(state.get("segment_name", ""), 80),
         "strategy": state.get("recommended_strategy", ""),
         "email_subject": state.get("draft_subject", ""),
         "crm_task_priority": "HIGH" if state["churn_probability"] >= 0.45 else "MEDIUM",
+        "human_approval_required": True,
     }
     trace = list(state.get("agent_trace", []))
-    trace.append("Workflow Agent: Packaged n8n CRM/email execution payload and queued for Human-in-the-Loop approval.")
-    return {"n8n_payload_json": json.dumps(payload, indent=2), "agent_trace": trace}
+    trace.append("Workflow Agent: Packaged idempotent n8n/CRM payload and queued for Human-in-the-Loop approval.")
+    return {
+        "n8n_payload_json": json.dumps(payload, indent=2),
+        "idempotency_key": idempotency_key,
+        "agent_trace": trace,
+    }
 
 
 def build_retention_graph():
@@ -141,9 +193,16 @@ def build_retention_graph():
 _RETENTION_GRAPH = build_retention_graph()
 
 
-def run_retention_agent_workflow(customer_record: Dict[str, Any], industry: str, top_drivers: List[str]) -> Dict[str, Any]:
-    """Execute the LangGraph multi-agent retention pipeline for a single customer."""
+def run_retention_agent_workflow(
+    customer_record: Dict[str, Any],
+    industry: str,
+    top_drivers: List[str],
+    org_id: int = 1,
+    max_retries: int = 2,
+) -> Dict[str, Any]:
+    """Execute the LangGraph multi-agent pipeline with retry policy and structured output validation."""
     initial_state: RetentionAgentState = {
+        "org_id": int(org_id),
         "customer_id": str(customer_record["customerID"]),
         "industry": industry,
         "churn_probability": float(customer_record["churn_probability"]),
@@ -159,4 +218,22 @@ def run_retention_agent_workflow(customer_record: Dict[str, Any], industry: str,
         "top_drivers": top_drivers,
         "agent_trace": [],
     }
-    return dict(_RETENTION_GRAPH.invoke(initial_state))
+
+    last_exc: Exception | None = None
+    for _ in range(max_retries + 1):
+        try:
+            raw_out = dict(_RETENTION_GRAPH.invoke(initial_state))
+            validated = AgentWorkflowOutput(
+                risk_summary=raw_out["risk_summary"],
+                recommended_strategy=raw_out["recommended_strategy"],
+                draft_subject=raw_out["draft_subject"],
+                draft_message=raw_out["draft_message"],
+                n8n_payload_json=raw_out["n8n_payload_json"],
+                idempotency_key=raw_out["idempotency_key"],
+                agent_trace=raw_out["agent_trace"],
+            )
+            return validated.model_dump()
+        except Exception as exc:
+            last_exc = exc
+
+    raise RuntimeError(f"LangGraph workflow failed after {max_retries + 1} attempts: {last_exc}")

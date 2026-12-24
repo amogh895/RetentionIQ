@@ -127,3 +127,28 @@ class WorkflowOutcomeRequest(BaseModel):
 
 class SampleDatasetRequest(BaseModel):
     industry: Literal["Telecom", "SaaS", "E-commerce", "Banking", "EdTech"] = "SaaS"
+
+
+class RegisterRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+    full_name: str = Field(min_length=2, max_length=120)
+    organization_name: str = Field(min_length=2, max_length=120)
+    industry: Literal["Telecom", "SaaS", "E-commerce", "Banking", "EdTech"] = "Telecom"
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=255)
+    password: str = Field(min_length=1, max_length=128)
+    org_id: Optional[int] = None
+
+
+class SwitchOrgRequest(BaseModel):
+    org_id: int = Field(ge=1)
+
+
+class MembershipCreateRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=255)
+    full_name: str = Field(min_length=2, max_length=120)
+    password: str = Field(min_length=8, max_length=128)
+    role: Literal["admin", "manager", "analyst", "viewer"] = "analyst"

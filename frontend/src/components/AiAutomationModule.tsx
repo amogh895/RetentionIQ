@@ -3,9 +3,9 @@
 import React, { useEffect, useState } from 'react';
 import { Bot, CheckCircle2, Loader2, Send, ThumbsDown, ThumbsUp, Webhook, XCircle } from 'lucide-react';
 import { api } from '@/lib/api';
-import type { WorkflowItem } from '@/lib/types';
+import type { IntegrationEventItem, WorkflowItem } from '@/lib/types';
 
-export default function AiAutomationModule() {
+export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: string }) {
   const [stats, setStats] = useState({
     total: 0,
     pending_approval: 0,
@@ -15,16 +15,20 @@ export default function AiAutomationModule() {
     retention_success_rate_pct: 0,
   });
   const [workflows, setWorkflows] = useState<WorkflowItem[]>([]);
+  const [integrationEvents, setIntegrationEvents] = useState<IntegrationEventItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [edits, setEdits] = useState<Record<number, { subject: string; message: string }>>({});
 
+  const canApprove = userRole === 'admin' || userRole === 'manager';
+
   const loadWorkflows = async () => {
     setLoading(true);
     try {
-      const res = await api.workflows();
+      const [res, evs] = await Promise.all([api.workflows(), api.integrationEvents()]);
       setStats(res.stats);
       setWorkflows(res.items);
+      setIntegrationEvents(evs);
       const map: Record<number, { subject: string; message: string }> = {};
       res.items.forEach((w) => {
         map[w.id] = { subject: w.draft_subject, message: w.draft_message };
@@ -196,23 +200,29 @@ export default function AiAutomationModule() {
 
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                     {isPending ? (
-                      <div className="flex gap-2.5">
-                        <button
-                          disabled={busy}
-                          onClick={() => handleDecision(w.id, 'approve')}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition cursor-pointer"
-                        >
-                          {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                          Approve &amp; Trigger Workflow
-                        </button>
-                        <button
-                          disabled={busy}
-                          onClick={() => handleDecision(w.id, 'reject')}
-                          className="px-4 py-2 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 font-semibold transition cursor-pointer"
-                        >
-                          Decline
-                        </button>
-                      </div>
+                      canApprove ? (
+                        <div className="flex gap-2.5">
+                          <button
+                            disabled={busy}
+                            onClick={() => handleDecision(w.id, 'approve')}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition cursor-pointer"
+                          >
+                            {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                            Approve &amp; Trigger Workflow
+                          </button>
+                          <button
+                            disabled={busy}
+                            onClick={() => handleDecision(w.id, 'reject')}
+                            className="px-4 py-2 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 font-semibold transition cursor-pointer"
+                          >
+                            Decline
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="text-xs font-semibold text-amber-700 bg-amber-50 px-3 py-1.5 rounded-lg border border-amber-200">
+                          Manager or Admin role required to approve external execution
+                        </span>
+                      )
                     ) : isApproved ? (
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-slate-500 font-semibold">Record Customer Outcome:</span>
@@ -246,6 +256,45 @@ export default function AiAutomationModule() {
             </div>
           );
         })}
+      </section>
+
+      {/* CRM, Email & n8n Integration Execution Log */}
+      <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
+        <h3 className="text-sm font-bold text-slate-900 mb-3">
+          CRM, Email &amp; n8n Execution Log (Idempotent Audit Trail)
+        </h3>
+        {integrationEvents.length === 0 ? (
+          <p className="text-xs text-slate-500">No external workflow dispatches recorded yet. Approve a workflow above to execute.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="bg-slate-100 text-slate-700">
+                  <th className="p-2.5">Provider</th>
+                  <th className="p-2.5">Event</th>
+                  <th className="p-2.5">Customer</th>
+                  <th className="p-2.5">Status</th>
+                  <th className="p-2.5">Attempts</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {integrationEvents.map((ev) => (
+                  <tr key={ev.id}>
+                    <td className="p-2.5 font-semibold text-slate-900">{ev.provider}</td>
+                    <td className="p-2.5 font-mono text-[11px]">{ev.event_type}</td>
+                    <td className="p-2.5 font-mono">{ev.customer_id}</td>
+                    <td className="p-2.5">
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700">
+                        {ev.status}
+                      </span>
+                    </td>
+                    <td className="p-2.5 font-mono">{ev.attempts}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
     </div>
   );

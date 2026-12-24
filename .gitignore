@@ -42,4 +42,6 @@ frontend/out/
 frontend/.next/
 backend/artifacts/
 mlruns/
+frontend/tsconfig.tsbuildinfo
+.env
 

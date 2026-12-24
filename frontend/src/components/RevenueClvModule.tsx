@@ -48,6 +48,8 @@ export default function RevenueClvModule({
 
   const clv = overview.analytics?.clv_summary;
   const uplift = overview.analytics?.uplift_summary || [];
+  const upliftEval = overview.analytics?.uplift_model_eval;
+  const forecast = overview.analytics?.six_month_forecast || [];
 
   const upliftOption: EChartsOption = useMemo(() => {
     return {
@@ -167,8 +169,15 @@ export default function RevenueClvModule({
         </div>
 
         <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <h3 className="text-sm font-bold text-slate-900 mb-3">Actionability Breakdown</h3>
-          <div className="space-y-3">
+          <h3 className="text-sm font-bold text-slate-900 mb-1">
+            T-Learner Uplift Validation &amp; 6-Month Revenue Forecast
+          </h3>
+          <p className="text-xs text-slate-500 mb-3">
+            {upliftEval
+              ? `Qini: ${upliftEval.qini_coefficient} | AUUC: ${upliftEval.auuc} (${upliftEval.source_mode === 'observed_treatment_control' ? 'Observed RCT' : 'Simulated Treatment Benchmark'})`
+              : 'Heuristic actionability tiers'}
+          </p>
+          <div className="space-y-2.5">
             {uplift.map((u) => (
               <div key={u.tier} className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs">
                 <div>
@@ -183,6 +192,20 @@ export default function RevenueClvModule({
               </div>
             ))}
           </div>
+          {forecast.length > 0 && (
+            <div className="mt-4 pt-3 border-t border-slate-100">
+              <div className="text-[11px] font-bold uppercase text-slate-500 mb-2">6-Month Projected Retention &amp; MRR</div>
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-[11px]">
+                {forecast.map((f) => (
+                  <div key={f.month} className="p-2 rounded-lg bg-indigo-50/70 border border-indigo-100 text-center">
+                    <div className="font-semibold text-slate-700">{f.month.replace('Month ', 'M')}</div>
+                    <div className="font-mono font-bold text-indigo-700">{f.projected_retention_pct}%</div>
+                    <div className="font-mono text-[10px] text-slate-500">${Math.round(f.projected_mrr / 1000)}k</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </section>
 

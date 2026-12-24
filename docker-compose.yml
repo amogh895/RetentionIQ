@@ -2,33 +2,59 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: retentioniq
-      POSTGRES_PASSWORD: retentioniq_dev_password
-      POSTGRES_DB: retentioniq
+      POSTGRES_USER: ${POSTGRES_USER:-retentioniq}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-retentioniq_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-retentioniq}
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-retentioniq}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 512M
 
   backend:
     build: .
     environment:
-      DATABASE_URL: postgresql+psycopg2://retentioniq:retentioniq_dev_password@postgres:5432/retentioniq
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-retentioniq}:${POSTGRES_PASSWORD:-retentioniq_dev_password}@postgres:5432/${POSTGRES_DB:-retentioniq}
+      RETENTIONIQ_JWT_SECRET: ${RETENTIONIQ_JWT_SECRET:-change-this-to-a-32-byte-production-secret}
+      N8N_WEBHOOK_URL: ${N8N_WEBHOOK_URL:-}
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:-retentioniq-n8n-dev-secret}
       LOKY_MAX_CPU_COUNT: "4"
     ports:
       - "8000:8000"
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
+    volumes:
+      - mlruns_data:/app/mlruns
+    deploy:
+      resources:
+        limits:
+          memory: 2G
 
   n8n:
     image: n8nio/n8n:latest
     ports:
       - "5678:5678"
     environment:
-      N8N_BASIC_AUTH_ACTIVE: "false"
+      N8N_BASIC_AUTH_ACTIVE: "true"
+      N8N_BASIC_AUTH_USER: ${N8N_USER:-admin}
+      N8N_BASIC_AUTH_PASSWORD: ${N8N_PASSWORD:-change-me}
     volumes:
       - n8n_data:/home/node/.n8n
+    deploy:
+      resources:
+        limits:
+          memory: 512M
 
 volumes:
   pgdata:
   n8n_data:
+  mlruns_data:

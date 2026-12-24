@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import copy
 import numpy as np
 import torch
 import torch.nn as nn
 from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.model_selection import train_test_split
 from sklearn.utils._tags import ClassifierTags
 
 
@@ -48,6 +50,8 @@ class PyTorchChurnClassifier(ClassifierMixin, BaseEstimator):
         weight_decay: float = 1e-3,
         epochs: int = 28,
         batch_size: int = 512,
+        patience: int = 5,
+        use_class_weight: bool = True,
         random_state: int = 42,
     ) -> None:
         self.hidden_dim = hidden_dim
@@ -56,12 +60,16 @@ class PyTorchChurnClassifier(ClassifierMixin, BaseEstimator):
         self.weight_decay = weight_decay
         self.epochs = epochs
         self.batch_size = batch_size
+        self.patience = patience
+        self.use_class_weight = use_class_weight
         self.random_state = random_state
 
         self.classes_ = np.array([0, 1])
         self.input_dim_: int = 0
         self.net_: TabularResNet | None = None
         self.feature_importances_: np.ndarray | None = None
+        self.best_val_loss_: float = float("inf")
+        self.stopped_epoch_: int = 0
 
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
@@ -83,18 +91,41 @@ class PyTorchChurnClassifier(ClassifierMixin, BaseEstimator):
             dropout=self.dropout,
         )
 
-        X_t = torch.from_numpy(X_arr)
-        y_t = torch.from_numpy(y_arr)
+        # Stratified validation split for early stopping & checkpoint restoration
+        y_flat = y_arr.ravel().astype(int)
+        if len(X_arr) >= 60 and np.bincount(y_flat).min() >= 4:
+            X_tr, X_val, y_tr, y_val = train_test_split(
+                X_arr, y_arr, test_size=0.15, random_state=self.random_state, stratify=y_flat
+            )
+        else:
+            X_tr, X_val, y_tr, y_val = X_arr, X_arr, y_arr, y_arr
+
+        X_t = torch.from_numpy(X_tr)
+        y_t = torch.from_numpy(y_tr)
+        X_val_t = torch.from_numpy(X_val)
+        y_val_t = torch.from_numpy(y_val)
         n = len(X_t)
+
+        # Mild class imbalance weighting (capped sqrt ratio to preserve probability calibration)
+        if self.use_class_weight and y_tr.sum() > 0:
+            neg_pos_ratio = float((len(y_tr) - y_tr.sum()) / max(1.0, float(y_tr.sum())))
+            pos_w = torch.tensor([min(2.0, float(np.sqrt(neg_pos_ratio)))], dtype=torch.float32)
+            criterion = nn.BCEWithLogitsLoss(pos_weight=pos_w)
+        else:
+            criterion = nn.BCEWithLogitsLoss()
 
         optimizer = torch.optim.AdamW(
             self.net_.parameters(), lr=self.lr, weight_decay=self.weight_decay
         )
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=self.epochs)
-        criterion = nn.BCEWithLogitsLoss()
 
-        self.net_.train()
-        for _ in range(self.epochs):
+        best_state = copy.deepcopy(self.net_.state_dict())
+        best_val = float("inf")
+        wait = 0
+        self.stopped_epoch_ = self.epochs
+
+        for ep in range(1, self.epochs + 1):
+            self.net_.train()
             perm = torch.randperm(n)
             for start in range(0, n, self.batch_size):
                 idx = perm[start : start + self.batch_size]
@@ -105,8 +136,23 @@ class PyTorchChurnClassifier(ClassifierMixin, BaseEstimator):
                 optimizer.step()
             scheduler.step()
 
+            self.net_.eval()
+            with torch.no_grad():
+                val_loss = float(criterion(self.net_(X_val_t), y_val_t).item())
+            if val_loss < best_val - 1e-4:
+                best_val = val_loss
+                best_state = copy.deepcopy(self.net_.state_dict())
+                wait = 0
+            else:
+                wait += 1
+                if wait >= self.patience:
+                    self.stopped_epoch_ = ep
+                    break
+
+        self.best_val_loss_ = round(best_val, 4)
+        self.net_.load_state_dict(best_state)
         self.net_.eval()
-        self.feature_importances_ = self._compute_global_saliency(X_arr[: min(400, n)])
+        self.feature_importances_ = self._compute_global_saliency(X_arr[: min(400, len(X_arr))])
         return self
 
     def _compute_global_saliency(self, X_sample: np.ndarray) -> np.ndarray:

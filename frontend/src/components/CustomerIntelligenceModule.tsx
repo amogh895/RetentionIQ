@@ -9,13 +9,14 @@ import {
   type ColumnDef,
   type SortingState,
 } from '@tanstack/react-table';
-import { AlertTriangle, Bot, Eye, Loader2, Search } from 'lucide-react';
+import { AlertTriangle, Bot, Download, Eye, Loader2, Search } from 'lucide-react';
 import { api } from '@/lib/api';
 import type { CustomerRecord } from '@/lib/types';
 
 interface Props {
   activeModel: string;
   segments: string[];
+  userRole: string;
   onInspectCustomer: (c: CustomerRecord) => void;
   onTriggerAgent: (customerId: string) => void;
 }
@@ -23,6 +24,7 @@ interface Props {
 export default function CustomerIntelligenceModule({
   activeModel,
   segments,
+  userRole,
   onInspectCustomer,
   onTriggerAgent,
 }: Props) {
@@ -140,14 +142,16 @@ export default function CustomerIntelligenceModule({
               >
                 <Eye className="w-3.5 h-3.5" /> Drivers
               </button>
-              <button
-                disabled={busy}
-                onClick={() => handleAgentClick(c.customerID)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold transition cursor-pointer"
-              >
-                {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Bot className="w-3.5 h-3.5" />}
-                Draft AI Save
-              </button>
+              {userRole !== 'viewer' && (
+                <button
+                  disabled={busy}
+                  onClick={() => handleAgentClick(c.customerID)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold transition cursor-pointer"
+                >
+                  {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Bot className="w-3.5 h-3.5" />}
+                  Draft AI Save
+                </button>
+              )}
             </div>
           );
         },
@@ -176,7 +180,30 @@ export default function CustomerIntelligenceModule({
             Interactive TanStack customer directory showing churn probability, behavioral segment, CLV exposure, and instant AI agent workflow creation.
           </p>
         </div>
-        {loading && <Loader2 className="w-4 h-4 text-indigo-600 animate-spin" />}
+        <div className="flex items-center gap-2">
+          {loading && <Loader2 className="w-4 h-4 text-indigo-600 animate-spin" />}
+          <button
+            type="button"
+            disabled={items.length === 0}
+            onClick={() => {
+              const header = 'customerID,churn_probability,segment_name,revenue_at_risk,Contract,tenure,is_anomaly';
+              const rows = items.map(
+                (r) =>
+                  `${r.customerID},${r.churn_probability},"${r.segment_name}",${r.revenue_at_risk},"${r.Contract}",${r.tenure},${r.is_anomaly}`
+              );
+              const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = 'retentioniq_customer_directory.csv';
+              a.click();
+              URL.revokeObjectURL(url);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 disabled:opacity-40 text-xs font-semibold text-slate-700 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" /> Export View CSV
+          </button>
+        </div>
       </div>
 
       {/* Filters */}

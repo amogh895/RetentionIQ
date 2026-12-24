@@ -78,9 +78,24 @@ export interface OverviewResponse {
       high_value_at_risk_count: number;
     };
     uplift_summary: UpliftSummaryItem[];
+    uplift_model_eval?: {
+      source_mode: string;
+      qini_coefficient: number;
+      auuc: number;
+      uplift_curve: Array<{ pct_targeted: number; uplift_pct: number; qini_gain: number; random_gain: number }>;
+    };
+    cluster_quality?: {
+      silhouette_score: number;
+      davies_bouldin_index: number;
+      stability_ari: number;
+    };
+    cohort_retention?: Array<{ cohort: string; customers: number; retention_rate_pct: number; monthly_revenue: number }>;
+    six_month_forecast?: Array<{ month: string; projected_retention_pct: number; projected_mrr: number }>;
     survival_curves: {
       curves: Record<string, SurvivalPoint[]>;
       median_retention_months: Record<string, number>;
+      censoring_rate_pct?: number;
+      censoring_note?: string;
     };
   };
   is_custom_dataset: boolean;
@@ -234,4 +249,59 @@ export interface WorkflowItem {
   outcome: 'pending' | 'retained' | 'churned';
   agent_trace?: string[];
   n8n_delivery?: string;
+}
+
+export interface AuthUser {
+  id: number;
+  email: string;
+  full_name: string;
+  org_id: number;
+  org_name: string;
+  org_industry: string;
+  role: 'admin' | 'manager' | 'analyst' | 'viewer';
+}
+
+export interface ModelRegistryItem {
+  id: number;
+  model_name: string;
+  version: number;
+  stage: 'champion' | 'challenger' | 'archived';
+  industry: string;
+  metrics: Record<string, number>;
+  mlflow_run_id: string;
+  created_at?: string;
+}
+
+export interface MonitoringReport {
+  feature_drift: Record<string, { psi: number; status: string }>;
+  max_feature_psi: number;
+  prediction_drift: {
+    psi: number;
+    status: string;
+    baseline_mean_prob: number;
+    current_mean_prob: number;
+  };
+  data_quality: {
+    missing_imputed: number;
+    duplicates_removed: number;
+    degradation_alert: boolean;
+  };
+  telemetry: {
+    requests_total: number;
+    errors_5xx_total: number;
+    avg_api_latency_ms: number;
+    ml_inferences_total: number;
+    avg_inference_latency_ms: number;
+  };
+}
+
+export interface IntegrationEventItem {
+  id: number;
+  provider: string;
+  event_type: string;
+  customer_id: string;
+  status: string;
+  attempts: number;
+  idempotency_key: string;
+  created_at?: string;
 }

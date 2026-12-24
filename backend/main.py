@@ -1,46 +1,106 @@
 import io
 import json
-import os
-import urllib.request
+import re
 from contextlib import asynccontextmanager
 from typing import Optional
 
 import pandas as pd
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import desc, select
+from sqlalchemy import desc, select, text
 from sqlalchemy.orm import Session
 
 from backend.agents import run_retention_agent_workflow
 from backend.config import FEATURES, FRONTEND_DIST_DIR, LEGACY_FRONTEND_DIST_DIR
 from backend.database import SessionLocal, get_db, init_db
-from backend.db_models import DatasetIngestion, Organization, RetentionCampaign, WorkflowApproval
+from backend.db_models import (
+    AuditLog,
+    DatasetIngestion,
+    ModelRegistryRecord,
+    Organization,
+    OrganizationMembership,
+    RetentionCampaign,
+    User,
+    WorkflowApproval,
+)
+from backend.integrations import integration_dispatcher, list_org_integration_events
 from backend.ml_engine import engineer_features, get_engine
+from backend.mlops import promote_or_rollback_model, register_model_version
+from backend.observability import ObservabilityAndSecurityMiddleware, metrics_collector
 from backend.schemas import (
     CampaignCreate,
     CustomerInput,
+    LoginRequest,
+    MembershipCreateRequest,
     PredictionResponse,
+    RegisterRequest,
     SampleDatasetRequest,
     SimulationRequest,
     SimulationResponse,
+    SwitchOrgRequest,
     WorkflowDecisionRequest,
     WorkflowOutcomeRequest,
 )
+from backend.security import (
+    TenantContext,
+    check_auth_rate_limit,
+    create_access_token,
+    get_current_context,
+    hash_password,
+    record_audit_log,
+    require_roles,
+    verify_password,
+)
+
+
+def _slugify(name: str) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "org"
+    return base[:80]
 
 
 def _seed_initial_records() -> None:
-    engine = get_engine()
+    engine = get_engine(org_id=1)
     with SessionLocal() as db:
         org = db.execute(select(Organization).where(Organization.id == 1)).scalar_one_or_none()
         if org is None:
-            org = Organization(id=1, name="RetentionIQ Enterprise Workspace", industry="Telecom")
+            org = Organization(
+                id=1,
+                name="RetentionIQ Enterprise Workspace",
+                slug="retentioniq-enterprise",
+                industry="Telecom",
+            )
             db.add(org)
             db.commit()
 
-        has_ingestion = db.execute(select(DatasetIngestion).limit(1)).scalar_one_or_none()
+        # Seed demo admin user for local/UI sign-in
+        demo_user = db.execute(select(User).where(User.email == "admin@retentioniq.ai")).scalar_one_or_none()
+        if demo_user is None:
+            demo_user = User(
+                email="admin@retentioniq.ai",
+                full_name="Enterprise Admin",
+                password_hash=hash_password("RetentionIQ!2026"),
+                is_active=True,
+            )
+            db.add(demo_user)
+            db.commit()
+            db.refresh(demo_user)
+
+        mem = db.execute(
+            select(OrganizationMembership).where(
+                OrganizationMembership.org_id == 1,
+                OrganizationMembership.user_id == demo_user.id,
+            )
+        ).scalar_one_or_none()
+        if mem is None:
+            db.add(OrganizationMembership(org_id=1, user_id=demo_user.id, role="admin"))
+            db.commit()
+
+        has_ingestion = db.execute(
+            select(DatasetIngestion).where(DatasetIngestion.org_id == 1).limit(1)
+        ).scalar_one_or_none()
         if has_ingestion is None:
             ov = engine.get_overview()
             dq = ov.get("data_quality", {})
@@ -58,7 +118,25 @@ def _seed_initial_records() -> None:
             )
             db.commit()
 
-        has_campaign = db.execute(select(RetentionCampaign).limit(1)).scalar_one_or_none()
+        has_reg = db.execute(
+            select(ModelRegistryRecord).where(ModelRegistryRecord.org_id == 1).limit(1)
+        ).scalar_one_or_none()
+        if has_reg is None:
+            ov = engine.get_overview()
+            best_m = ov["best_model"]
+            register_model_version(
+                db=db,
+                org_id=1,
+                model_name=best_m,
+                industry=ov["industry"],
+                metrics=engine.bundle["test_evaluations"].get(best_m, {}),
+                stage="champion",
+                user_id=demo_user.id,
+            )
+
+        has_campaign = db.execute(
+            select(RetentionCampaign).where(RetentionCampaign.org_id == 1).limit(1)
+        ).scalar_one_or_none()
         if has_campaign is None:
             db.add_all(
                 [
@@ -86,7 +164,9 @@ def _seed_initial_records() -> None:
             )
             db.commit()
 
-        has_wf = db.execute(select(WorkflowApproval).limit(1)).scalar_one_or_none()
+        has_wf = db.execute(
+            select(WorkflowApproval).where(WorkflowApproval.org_id == 1).limit(1)
+        ).scalar_one_or_none()
         if has_wf is None:
             top_custs = engine.get_customers(page=1, page_size=2)["items"]
             for c in top_custs:
@@ -100,6 +180,7 @@ def _seed_initial_records() -> None:
                             f"Stay: {rec['tenure']} months",
                             f"Monthly Bill: ${rec['MonthlyCharges']:.0f}",
                         ],
+                        org_id=1,
                     )
                     db.add(
                         WorkflowApproval(
@@ -114,6 +195,8 @@ def _seed_initial_records() -> None:
                             draft_subject=agent_out["draft_subject"],
                             draft_message=agent_out["draft_message"],
                             n8n_payload_json=agent_out["n8n_payload_json"],
+                            agent_trace_json=json.dumps(agent_out.get("agent_trace", [])),
+                            idempotency_key=agent_out["idempotency_key"],
                             status="pending_approval",
                             outcome="pending",
                         )
@@ -124,18 +207,19 @@ def _seed_initial_records() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    get_engine()
+    get_engine(org_id=1)
     _seed_initial_records()
     yield
 
 
 app = FastAPI(
     title="RetentionIQ Enterprise AI Platform API",
-    description="Multi-Industry Customer Retention Intelligence, Deep Learning, Unsupervised Segmentation, SHAP Explainability & LangGraph Agentic Automation",
-    version="2.0.0",
+    description="Multi-Tenant Enterprise AI Customer Retention, Deep Learning, MLOps & LangGraph Automation API",
+    version="2.1.0",
     lifespan=lifespan,
 )
 
+app.add_middleware(ObservabilityAndSecurityMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -145,11 +229,11 @@ app.add_middleware(
 )
 
 
-def _record_ingestion(db: Session, ov: dict) -> None:
+def _record_ingestion(db: Session, org_id: int, ov: dict) -> None:
     dq = ov.get("data_quality", {})
     db.add(
         DatasetIngestion(
-            org_id=1,
+            org_id=org_id,
             filename=ov["dataset"],
             industry=ov["industry"],
             row_count=ov["sample_size_total"],
@@ -162,49 +246,288 @@ def _record_ingestion(db: Session, ov: dict) -> None:
     db.commit()
 
 
-@app.get("/api/health")
-def health_check():
-    engine = get_engine()
+api_router = APIRouter()
+
+
+@api_router.get("/health")
+def health_check(db: Session = Depends(get_db)):
+    db_ok = True
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception:
+        db_ok = False
+    engine = get_engine(org_id=1)
     return {
-        "status": "ok",
+        "status": "ok" if db_ok else "degraded",
+        "database": "connected" if db_ok else "error",
         "service": "RetentionIQ Enterprise AI Backend",
-        "dataset_name": engine.bundle.get("dataset_name", "IBM Telco Customer Churn (Default)"),
-        "industry": engine.bundle.get("industry", "Telecom"),
-        "is_custom_dataset": bool(engine.bundle.get("is_custom_dataset", False)),
-        "has_ground_truth": bool(engine.bundle.get("has_ground_truth", True)),
-        "best_model": engine.bundle.get("best_model", "Deep Learning (PyTorch)"),
+        "api_version": "v1",
         "models_loaded": list(engine.bundle["models"].keys()),
-        "dataset_records": engine.bundle["total_dataset_rows"],
-        "holdout_records": engine.bundle["test_rows"],
     }
 
 
-@app.get("/api/overview")
-def get_overview(model_name: Optional[str] = Query(None)):
-    return get_engine().get_overview(active_model=model_name)
+# ==============================================================================
+# AUTHENTICATION & MULTI-TENANT RBAC
+# ==============================================================================
+@api_router.post("/auth/register", status_code=status.HTTP_201_CREATED)
+def register_org_and_user(
+    req: RegisterRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    check_auth_rate_limit(request)
+    email = req.email.strip().lower()
+    if db.execute(select(User).where(User.email == email)).scalar_one_or_none() is not None:
+        raise HTTPException(status_code=400, detail="Email is already registered.")
+
+    base_slug = _slugify(req.organization_name)
+    slug = base_slug
+    idx = 1
+    while db.execute(select(Organization).where(Organization.slug == slug)).scalar_one_or_none() is not None:
+        idx += 1
+        slug = f"{base_slug}-{idx}"
+
+    org = Organization(name=req.organization_name.strip(), slug=slug, industry=req.industry)
+    user = User(email=email, full_name=req.full_name.strip(), password_hash=hash_password(req.password))
+    db.add_all([org, user])
+    db.commit()
+    db.refresh(org)
+    db.refresh(user)
+
+    db.add(OrganizationMembership(org_id=org.id, user_id=user.id, role="admin"))
+    db.commit()
+
+    # Initialize isolated tenant engine
+    eng = get_engine(org_id=org.id)
+    ov = eng.get_overview()
+    register_model_version(
+        db=db,
+        org_id=org.id,
+        model_name=ov["best_model"],
+        industry=org.industry,
+        metrics=eng.bundle["test_evaluations"].get(ov["best_model"], {}),
+        stage="champion",
+        user_id=user.id,
+    )
+    record_audit_log(db, org.id, user.id, "org.register", "organization", str(org.id), {"industry": org.industry})
+
+    token = create_access_token(user.id, user.email, org.id, "admin")
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "id": user.id,
+            "email": user.email,
+            "full_name": user.full_name,
+            "org_id": org.id,
+            "org_name": org.name,
+            "org_industry": org.industry,
+            "role": "admin",
+        },
+    }
 
 
-@app.post("/api/dataset/upload")
+@api_router.post("/auth/login")
+def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
+    check_auth_rate_limit(request)
+    email = req.email.strip().lower()
+    user = db.execute(select(User).where(User.email == email, User.is_active.is_(True))).scalar_one_or_none()
+    if user is None or not verify_password(req.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    memberships = db.execute(
+        select(OrganizationMembership).where(OrganizationMembership.user_id == user.id)
+    ).scalars().all()
+    if not memberships:
+        raise HTTPException(status_code=403, detail="User does not belong to any organization.")
+
+    chosen = memberships[0]
+    if req.org_id is not None:
+        matched = [m for m in memberships if m.org_id == req.org_id]
+        if not matched:
+            raise HTTPException(status_code=403, detail="Cross-organization access denied.")
+        chosen = matched[0]
+
+    org = db.execute(select(Organization).where(Organization.id == chosen.org_id)).scalar_one()
+    record_audit_log(db, org.id, user.id, "auth.login", "user", str(user.id), {"role": chosen.role})
+    token = create_access_token(user.id, user.email, org.id, chosen.role)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "id": user.id,
+            "email": user.email,
+            "full_name": user.full_name,
+            "org_id": org.id,
+            "org_name": org.name,
+            "org_industry": org.industry,
+            "role": chosen.role,
+        },
+    }
+
+
+@api_router.get("/auth/me")
+def get_me(ctx: TenantContext = Depends(get_current_context), db: Session = Depends(get_db)):
+    memberships = db.execute(
+        select(OrganizationMembership, Organization)
+        .join(Organization, Organization.id == OrganizationMembership.org_id)
+        .where(OrganizationMembership.user_id == ctx.user_id)
+    ).all()
+    return {
+        "user": {
+            "id": ctx.user_id,
+            "email": ctx.email,
+            "full_name": ctx.full_name,
+            "org_id": ctx.org_id,
+            "org_name": ctx.org_name,
+            "org_industry": ctx.org_industry,
+            "role": ctx.role,
+        },
+        "organizations": [
+            {"org_id": o.id, "name": o.name, "industry": o.industry, "role": m.role}
+            for m, o in memberships
+        ],
+    }
+
+
+@api_router.post("/auth/switch-org")
+def switch_organization(
+    req: SwitchOrgRequest,
+    ctx: TenantContext = Depends(get_current_context),
+    db: Session = Depends(get_db),
+):
+    mem = db.execute(
+        select(OrganizationMembership).where(
+            OrganizationMembership.user_id == ctx.user_id,
+            OrganizationMembership.org_id == req.org_id,
+        )
+    ).scalar_one_or_none()
+    if mem is None:
+        raise HTTPException(status_code=403, detail="Cross-organization access denied.")
+    org = db.execute(select(Organization).where(Organization.id == req.org_id)).scalar_one()
+    token = create_access_token(ctx.user_id, ctx.email, org.id, mem.role)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "id": ctx.user_id,
+            "email": ctx.email,
+            "full_name": ctx.full_name,
+            "org_id": org.id,
+            "org_name": org.name,
+            "org_industry": org.industry,
+            "role": mem.role,
+        },
+    }
+
+
+@api_router.get("/orgs/members")
+def list_org_members(
+    ctx: TenantContext = Depends(require_roles(["admin", "manager"])),
+    db: Session = Depends(get_db),
+):
+    rows = db.execute(
+        select(OrganizationMembership, User)
+        .join(User, User.id == OrganizationMembership.user_id)
+        .where(OrganizationMembership.org_id == ctx.org_id)
+    ).all()
+    return [
+        {"user_id": u.id, "email": u.email, "full_name": u.full_name, "role": m.role}
+        for m, u in rows
+    ]
+
+
+@api_router.post("/orgs/members", status_code=status.HTTP_201_CREATED)
+def add_org_member(
+    req: MembershipCreateRequest,
+    ctx: TenantContext = Depends(require_roles(["admin"])),
+    db: Session = Depends(get_db),
+):
+    email = req.email.strip().lower()
+    user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
+    if user is None:
+        user = User(email=email, full_name=req.full_name.strip(), password_hash=hash_password(req.password))
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+    existing = db.execute(
+        select(OrganizationMembership).where(
+            OrganizationMembership.org_id == ctx.org_id,
+            OrganizationMembership.user_id == user.id,
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        existing.role = req.role
+    else:
+        db.add(OrganizationMembership(org_id=ctx.org_id, user_id=user.id, role=req.role))
+    db.commit()
+    record_audit_log(db, ctx.org_id, ctx.user_id, "org.member_added", "user", str(user.id), {"role": req.role})
+    return {"user_id": user.id, "email": user.email, "full_name": user.full_name, "role": req.role}
+
+
+# ==============================================================================
+# TENANT-ISOLATED OVERVIEW, DATA INGESTION & PREDICTIONS
+# ==============================================================================
+@api_router.get("/overview")
+def get_overview(
+    model_name: Optional[str] = Query(None),
+    ctx: TenantContext = Depends(get_current_context),
+):
+    return get_engine(ctx.org_id).get_overview(active_model=model_name)
+
+
+@api_router.post("/dataset/upload")
 async def upload_dataset_csv(
     file: UploadFile = File(...),
     industry: str = Form("Telecom"),
+    retrain_mode: str = Form("evaluate_only"),
     model_name: Optional[str] = Form(None),
+    ctx: TenantContext = Depends(require_roles(["admin", "manager", "analyst"])),
     db: Session = Depends(get_db),
 ):
     if not file.filename or not file.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="Please upload a valid .csv file.")
+    if retrain_mode == "promote_if_approved" and ctx.role not in {"admin", "manager"}:
+        raise HTTPException(status_code=403, detail="Only admin or manager roles can promote production models.")
 
     try:
         raw_bytes = await file.read()
+        if len(raw_bytes) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="CSV file size exceeds 20 MB limit.")
         df = pd.read_csv(io.BytesIO(raw_bytes))
         if len(df) == 0:
             raise HTTPException(status_code=400, detail="Uploaded CSV contains zero rows.")
         if len(df) > 50000:
             raise HTTPException(status_code=400, detail="Dataset limit is 50,000 rows per upload.")
-        engine = get_engine()
-        await run_in_threadpool(engine.load_custom_csv, df, file.filename, industry)
+        engine = get_engine(ctx.org_id)
+        await run_in_threadpool(engine.load_custom_csv, df, file.filename, industry, retrain_mode)
         ov = engine.get_overview(active_model=model_name)
-        _record_ingestion(db, ov)
+        _record_ingestion(db, ctx.org_id, ov)
+
+        if retrain_mode in {"propose_challenger", "promote_if_approved"}:
+            stage = "champion" if retrain_mode == "promote_if_approved" else "challenger"
+            chal = engine.challenger_bundle if stage == "challenger" and engine.challenger_bundle else engine.bundle
+            best_m = chal["best_model"]
+            register_model_version(
+                db=db,
+                org_id=ctx.org_id,
+                model_name=best_m,
+                industry=industry,
+                metrics=chal["test_evaluations"].get(best_m, {}),
+                stage=stage,
+                mlflow_run_id=chal.get("mlflow_run_id", ""),
+                user_id=ctx.user_id,
+            )
+
+        record_audit_log(
+            db,
+            ctx.org_id,
+            ctx.user_id,
+            "dataset.upload",
+            "dataset",
+            file.filename,
+            {"industry": industry, "retrain_mode": retrain_mode, "rows": len(df)},
+        )
         return JSONResponse(content=ov)
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
@@ -214,27 +537,48 @@ async def upload_dataset_csv(
         raise HTTPException(status_code=500, detail=f"Failed to process uploaded CSV: {exc}")
 
 
-@app.post("/api/dataset/sample")
-async def load_sample_industry(req: SampleDatasetRequest, db: Session = Depends(get_db)):
-    engine = get_engine()
+@api_router.post("/dataset/sample")
+async def load_sample_industry(
+    req: SampleDatasetRequest,
+    ctx: TenantContext = Depends(require_roles(["admin", "manager", "analyst"])),
+    db: Session = Depends(get_db),
+):
+    engine = get_engine(ctx.org_id)
     await run_in_threadpool(engine.load_industry_sample, req.industry)
     ov = engine.get_overview()
-    _record_ingestion(db, ov)
+    _record_ingestion(db, ctx.org_id, ov)
+    record_audit_log(db, ctx.org_id, ctx.user_id, "dataset.sample", "dataset", req.industry, {})
     return JSONResponse(content=ov)
 
 
-@app.post("/api/dataset/reset")
-def reset_dataset(model_name: Optional[str] = Query(None), db: Session = Depends(get_db)):
-    engine = get_engine()
+@api_router.post("/dataset/reset")
+def reset_dataset(
+    model_name: Optional[str] = Query(None),
+    ctx: TenantContext = Depends(require_roles(["admin", "manager", "analyst"])),
+    db: Session = Depends(get_db),
+):
+    engine = get_engine(ctx.org_id)
     engine.reset_default_dataset()
     ov = engine.get_overview(active_model=model_name)
-    _record_ingestion(db, ov)
+    _record_ingestion(db, ctx.org_id, ov)
     return ov
 
 
-@app.get("/api/dataset/history")
-def get_ingestion_history(db: Session = Depends(get_db)):
-    rows = db.execute(select(DatasetIngestion).order_by(desc(DatasetIngestion.id)).limit(15)).scalars().all()
+@api_router.get("/dataset/history")
+def get_ingestion_history(
+    ctx: TenantContext = Depends(get_current_context),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.execute(
+            select(DatasetIngestion)
+            .where(DatasetIngestion.org_id == ctx.org_id)
+            .order_by(desc(DatasetIngestion.id))
+            .limit(15)
+        )
+        .scalars()
+        .all()
+    )
     return [
         {
             "id": r.id,
@@ -251,17 +595,28 @@ def get_ingestion_history(db: Session = Depends(get_db)):
     ]
 
 
-@app.post("/api/predict", response_model=PredictionResponse)
-def predict_customer(payload: CustomerInput):
-    return get_engine().predict_customer(payload)
+@api_router.post("/predict", response_model=PredictionResponse)
+def predict_customer(
+    payload: CustomerInput,
+    ctx: TenantContext = Depends(get_current_context),
+):
+    import time
+
+    t0 = time.perf_counter()
+    res = get_engine(ctx.org_id).predict_customer(payload)
+    metrics_collector.record_inference((time.perf_counter() - t0) * 1000.0)
+    return res
 
 
-@app.post("/api/simulate-threshold", response_model=SimulationResponse)
-def simulate_threshold(req: SimulationRequest):
-    return get_engine().simulate_policy(req)
+@api_router.post("/simulate-threshold", response_model=SimulationResponse)
+def simulate_threshold(
+    req: SimulationRequest,
+    ctx: TenantContext = Depends(get_current_context),
+):
+    return get_engine(ctx.org_id).simulate_policy(req)
 
 
-@app.get("/api/customers")
+@api_router.get("/customers")
 def list_customers(
     model_name: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
@@ -272,8 +627,9 @@ def list_customers(
     anomaly_only: bool = Query(False),
     page: int = Query(1, ge=1),
     page_size: int = Query(15, ge=5, le=100),
+    ctx: TenantContext = Depends(get_current_context),
 ):
-    return get_engine().get_customers(
+    return get_engine(ctx.org_id).get_customers(
         model_name=model_name,
         search=search,
         risk_tier=risk_tier,
@@ -286,15 +642,15 @@ def list_customers(
     )
 
 
-@app.post("/api/batch-predict")
+@api_router.post("/batch-predict")
 async def batch_predict(
     file: UploadFile = File(...),
     model_name: Optional[str] = Form(None),
     threshold: float = Form(0.21),
+    ctx: TenantContext = Depends(require_roles(["admin", "manager", "analyst"])),
 ):
     if not file.filename or not file.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="Please upload a valid .csv file.")
-
     try:
         raw_bytes = await file.read()
         df = pd.read_csv(io.BytesIO(raw_bytes))
@@ -302,7 +658,7 @@ async def batch_predict(
             raise HTTPException(status_code=400, detail="Uploaded CSV contains zero rows.")
         if len(df) > 25000:
             raise HTTPException(status_code=400, detail="Batch limit is 25,000 rows per upload.")
-        result = get_engine().score_batch_dataframe(df, model_name=model_name, threshold=threshold)
+        result = get_engine(ctx.org_id).score_batch_dataframe(df, model_name=model_name, threshold=threshold)
         return JSONResponse(content=result)
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
@@ -313,11 +669,98 @@ async def batch_predict(
 
 
 # ==============================================================================
-# RETENTION CAMPAIGNS & ROI TRACKING
+# MLOPS: MODEL REGISTRY, DRIFT MONITORING, PROMOTION & ROLLBACK
 # ==============================================================================
-@app.get("/api/campaigns")
-def list_campaigns(db: Session = Depends(get_db)):
-    rows = db.execute(select(RetentionCampaign).order_by(desc(RetentionCampaign.id))).scalars().all()
+@api_router.get("/mlops/registry")
+def list_model_registry(
+    ctx: TenantContext = Depends(get_current_context),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.execute(
+            select(ModelRegistryRecord)
+            .where(ModelRegistryRecord.org_id == ctx.org_id)
+            .order_by(desc(ModelRegistryRecord.version))
+            .limit(20)
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": r.id,
+            "model_name": r.model_name,
+            "version": r.version,
+            "stage": r.stage,
+            "industry": r.industry,
+            "metrics": json.loads(r.metrics_json or "{}"),
+            "mlflow_run_id": r.mlflow_run_id,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+
+
+@api_router.get("/mlops/monitoring")
+def get_monitoring(ctx: TenantContext = Depends(get_current_context)):
+    return get_engine(ctx.org_id).get_monitoring()
+
+
+@api_router.post("/mlops/promote-challenger")
+def promote_staged_challenger(
+    ctx: TenantContext = Depends(require_roles(["admin", "manager"])),
+    db: Session = Depends(get_db),
+):
+    eng = get_engine(ctx.org_id)
+    try:
+        ov = eng.promote_challenger()
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    best_m = ov["best_model"]
+    rec = register_model_version(
+        db=db,
+        org_id=ctx.org_id,
+        model_name=best_m,
+        industry=ov["industry"],
+        metrics=eng.bundle["test_evaluations"].get(best_m, {}),
+        stage="champion",
+        mlflow_run_id=eng.bundle.get("mlflow_run_id", ""),
+        user_id=ctx.user_id,
+    )
+    record_audit_log(db, ctx.org_id, ctx.user_id, "mlops.promote_challenger", "model_registry", str(rec.id), {})
+    return {"promoted_version": rec.version, "overview": ov}
+
+
+@api_router.post("/mlops/rollback/{version_id}")
+def rollback_model(
+    version_id: int,
+    ctx: TenantContext = Depends(require_roles(["admin", "manager"])),
+    db: Session = Depends(get_db),
+):
+    rec = promote_or_rollback_model(db, ctx.org_id, version_id, ctx.user_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Model registry version not found for this organization.")
+    record_audit_log(db, ctx.org_id, ctx.user_id, "mlops.rollback", "model_registry", str(rec.id), {"version": rec.version})
+    return {"id": rec.id, "version": rec.version, "model_name": rec.model_name, "stage": rec.stage}
+
+
+# ==============================================================================
+# RETENTION CAMPAIGNS (TENANT-ISOLATED)
+# ==============================================================================
+@api_router.get("/campaigns")
+def list_campaigns(
+    ctx: TenantContext = Depends(get_current_context),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.execute(
+            select(RetentionCampaign)
+            .where(RetentionCampaign.org_id == ctx.org_id)
+            .order_by(desc(RetentionCampaign.id))
+        )
+        .scalars()
+        .all()
+    )
     return [
         {
             "id": r.id,
@@ -335,9 +778,13 @@ def list_campaigns(db: Session = Depends(get_db)):
     ]
 
 
-@app.post("/api/campaigns")
-def create_campaign(req: CampaignCreate, db: Session = Depends(get_db)):
-    engine = get_engine()
+@api_router.post("/campaigns")
+def create_campaign(
+    req: CampaignCreate,
+    ctx: TenantContext = Depends(require_roles(["admin", "manager", "analyst"])),
+    db: Session = Depends(get_db),
+):
+    engine = get_engine(ctx.org_id)
     holdout = engine.bundle["holdout_df"]
     if req.target_segment == "All High Risk":
         matched = holdout[holdout["pred_proba"] >= 0.45]
@@ -353,7 +800,7 @@ def create_campaign(req: CampaignCreate, db: Session = Depends(get_db)):
     projected_savings = round(rev_at_risk * 0.45, 2)
 
     camp = RetentionCampaign(
-        org_id=1,
+        org_id=ctx.org_id,
         name=req.name,
         target_segment=req.target_segment,
         offer_type=req.offer_type,
@@ -365,6 +812,7 @@ def create_campaign(req: CampaignCreate, db: Session = Depends(get_db)):
     db.add(camp)
     db.commit()
     db.refresh(camp)
+    record_audit_log(db, ctx.org_id, ctx.user_id, "campaign.create", "campaign", str(camp.id), {"name": camp.name})
     return {
         "id": camp.id,
         "name": camp.name,
@@ -379,7 +827,7 @@ def create_campaign(req: CampaignCreate, db: Session = Depends(get_db)):
 
 
 # ==============================================================================
-# LANGGRAPH AGENTIC AI & HUMAN-IN-THE-LOOP APPROVALS (n8n INTEGRATION)
+# LANGGRAPH AGENTIC AI, HUMAN APPROVALS & CRM/n8n INTEGRATIONS
 # ==============================================================================
 def _serialize_workflow(w: WorkflowApproval) -> dict:
     return {
@@ -394,6 +842,9 @@ def _serialize_workflow(w: WorkflowApproval) -> dict:
         "draft_subject": w.draft_subject,
         "draft_message": w.draft_message,
         "n8n_payload": json.loads(w.n8n_payload_json),
+        "agent_trace": json.loads(w.agent_trace_json or "[]"),
+        "idempotency_key": w.idempotency_key,
+        "execution_attempts": w.execution_attempts,
         "status": w.status,
         "outcome": w.outcome,
         "created_at": w.created_at.isoformat() if w.created_at else None,
@@ -401,9 +852,21 @@ def _serialize_workflow(w: WorkflowApproval) -> dict:
     }
 
 
-@app.get("/api/workflows")
-def list_workflows(db: Session = Depends(get_db)):
-    rows = db.execute(select(WorkflowApproval).order_by(desc(WorkflowApproval.id)).limit(30)).scalars().all()
+@api_router.get("/workflows")
+def list_workflows(
+    ctx: TenantContext = Depends(get_current_context),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.execute(
+            select(WorkflowApproval)
+            .where(WorkflowApproval.org_id == ctx.org_id)
+            .order_by(desc(WorkflowApproval.id))
+            .limit(30)
+        )
+        .scalars()
+        .all()
+    )
     items = [_serialize_workflow(w) for w in rows]
     retained = sum(1 for w in rows if w.outcome == "retained")
     churned = sum(1 for w in rows if w.outcome == "churned")
@@ -422,12 +885,16 @@ def list_workflows(db: Session = Depends(get_db)):
     }
 
 
-@app.post("/api/workflows/generate/{customer_id}")
-def generate_workflow_for_customer(customer_id: str, db: Session = Depends(get_db)):
-    engine = get_engine()
+@api_router.post("/workflows/generate/{customer_id}")
+def generate_workflow_for_customer(
+    customer_id: str,
+    ctx: TenantContext = Depends(require_roles(["admin", "manager", "analyst"])),
+    db: Session = Depends(get_db),
+):
+    engine = get_engine(ctx.org_id)
     rec = engine.get_customer_record(customer_id)
     if rec is None:
-        raise HTTPException(status_code=404, detail=f"Customer '{customer_id}' not found in active cohort.")
+        raise HTTPException(status_code=404, detail=f"Customer '{customer_id}' not found in organization cohort.")
 
     raw_row = rec["raw_row"]
     df_one = engineer_features(pd.DataFrame([raw_row.to_dict()]))
@@ -437,10 +904,12 @@ def generate_workflow_for_customer(customer_id: str, db: Session = Depends(get_d
     top_driver_texts = [f"{d.label}: {d.value}" for d in drivers[:3]]
 
     industry = engine.bundle.get("industry", "Telecom")
-    agent_out = run_retention_agent_workflow(rec, industry=industry, top_drivers=top_driver_texts)
+    agent_out = run_retention_agent_workflow(
+        rec, industry=industry, top_drivers=top_driver_texts, org_id=ctx.org_id
+    )
 
     wf = WorkflowApproval(
-        org_id=1,
+        org_id=ctx.org_id,
         customer_id=rec["customerID"],
         industry=industry,
         risk_score=rec["churn_probability"],
@@ -451,20 +920,31 @@ def generate_workflow_for_customer(customer_id: str, db: Session = Depends(get_d
         draft_subject=agent_out["draft_subject"],
         draft_message=agent_out["draft_message"],
         n8n_payload_json=agent_out["n8n_payload_json"],
+        agent_trace_json=json.dumps(agent_out.get("agent_trace", [])),
+        idempotency_key=agent_out["idempotency_key"],
         status="pending_approval",
         outcome="pending",
     )
     db.add(wf)
     db.commit()
     db.refresh(wf)
-    payload = _serialize_workflow(wf)
-    payload["agent_trace"] = agent_out.get("agent_trace", [])
-    return payload
+    record_audit_log(db, ctx.org_id, ctx.user_id, "workflow.generate", "workflow", str(wf.id), {"customer_id": customer_id})
+    return _serialize_workflow(wf)
 
 
-@app.post("/api/workflows/{workflow_id}/decision")
-def decide_workflow(workflow_id: int, req: WorkflowDecisionRequest, db: Session = Depends(get_db)):
-    wf = db.execute(select(WorkflowApproval).where(WorkflowApproval.id == workflow_id)).scalar_one_or_none()
+@api_router.post("/workflows/{workflow_id}/decision")
+def decide_workflow(
+    workflow_id: int,
+    req: WorkflowDecisionRequest,
+    ctx: TenantContext = Depends(require_roles(["admin", "manager"])),
+    db: Session = Depends(get_db),
+):
+    wf = db.execute(
+        select(WorkflowApproval).where(
+            WorkflowApproval.id == workflow_id,
+            WorkflowApproval.org_id == ctx.org_id,
+        )
+    ).scalar_one_or_none()
     if wf is None:
         raise HTTPException(status_code=404, detail="Workflow not found.")
 
@@ -473,36 +953,55 @@ def decide_workflow(workflow_id: int, req: WorkflowDecisionRequest, db: Session 
     if req.edited_message:
         wf.draft_message = req.edited_message
 
-    n8n_delivery = "queued_locally"
+    integrations_out = []
     if req.decision == "approve":
         wf.status = "approved_executed"
-        webhook_url = os.getenv("N8N_WEBHOOK_URL")
-        if webhook_url:
-            try:
-                body = wf.n8n_payload_json.encode("utf-8")
-                r = urllib.request.Request(
-                    webhook_url, data=body, headers={"Content-Type": "application/json"}, method="POST"
-                )
-                with urllib.request.urlopen(r, timeout=3) as resp:
-                    n8n_delivery = f"dispatched_http_{resp.status}"
-            except Exception:
-                n8n_delivery = "webhook_unreachable_logged_locally"
-        else:
-            n8n_delivery = "executed_ready_for_n8n_webhook"
+        wf.approved_by_user_id = ctx.user_id
+        wf.execution_attempts = wf.execution_attempts + 1
+        integrations_out = integration_dispatcher.dispatch_approved_workflow(
+            db=db,
+            org_id=ctx.org_id,
+            customer_id=wf.customer_id,
+            idempotency_key=wf.idempotency_key or f"wf-{wf.id}",
+            n8n_payload=json.loads(wf.n8n_payload_json),
+            email_subject=wf.draft_subject,
+            email_body=wf.draft_message,
+        )
+        n8n_delivery = integrations_out[0]["status"] if integrations_out else "mock_executed"
     else:
         wf.status = "rejected"
         n8n_delivery = "cancelled_by_manager"
 
     db.commit()
     db.refresh(wf)
+    record_audit_log(
+        db,
+        ctx.org_id,
+        ctx.user_id,
+        f"workflow.{req.decision}",
+        "workflow",
+        str(wf.id),
+        {"status": wf.status},
+    )
     res = _serialize_workflow(wf)
     res["n8n_delivery"] = n8n_delivery
+    res["integrations"] = integrations_out
     return res
 
 
-@app.post("/api/workflows/{workflow_id}/outcome")
-def update_workflow_outcome(workflow_id: int, req: WorkflowOutcomeRequest, db: Session = Depends(get_db)):
-    wf = db.execute(select(WorkflowApproval).where(WorkflowApproval.id == workflow_id)).scalar_one_or_none()
+@api_router.post("/workflows/{workflow_id}/outcome")
+def update_workflow_outcome(
+    workflow_id: int,
+    req: WorkflowOutcomeRequest,
+    ctx: TenantContext = Depends(require_roles(["admin", "manager", "analyst"])),
+    db: Session = Depends(get_db),
+):
+    wf = db.execute(
+        select(WorkflowApproval).where(
+            WorkflowApproval.id == workflow_id,
+            WorkflowApproval.org_id == ctx.org_id,
+        )
+    ).scalar_one_or_none()
     if wf is None:
         raise HTTPException(status_code=404, detail="Workflow not found.")
     wf.outcome = req.outcome
@@ -511,7 +1010,54 @@ def update_workflow_outcome(workflow_id: int, req: WorkflowOutcomeRequest, db: S
     return _serialize_workflow(wf)
 
 
-# Serve static frontend (Next.js static export in frontend/out or Vite fallback in frontend/dist)
+@api_router.get("/integrations/events")
+def get_integration_events(
+    ctx: TenantContext = Depends(get_current_context),
+    db: Session = Depends(get_db),
+):
+    return list_org_integration_events(db, ctx.org_id)
+
+
+@api_router.get("/audit-logs")
+def get_audit_logs(
+    ctx: TenantContext = Depends(require_roles(["admin", "manager"])),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.execute(
+            select(AuditLog)
+            .where(AuditLog.org_id == ctx.org_id)
+            .order_by(desc(AuditLog.id))
+            .limit(30)
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": r.id,
+            "user_id": r.user_id,
+            "action": r.action,
+            "resource_type": r.resource_type,
+            "resource_id": r.resource_id,
+            "correlation_id": r.correlation_id,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+
+
+@api_router.get("/observability/metrics")
+def get_observability_metrics(ctx: TenantContext = Depends(require_roles(["admin", "manager"]))):
+    return metrics_collector.snapshot()
+
+
+# Mount both /api (backward-compatible) and /api/v1 (versioned enterprise API)
+app.include_router(api_router, prefix="/api")
+app.include_router(api_router, prefix="/api/v1")
+
+
+# Serve static frontend (Next.js static export in frontend/out or fallback)
 _SERVE_DIR = FRONTEND_DIST_DIR if FRONTEND_DIST_DIR.exists() else LEGACY_FRONTEND_DIST_DIR
 if _SERVE_DIR.exists():
     for sub in ("_next", "assets"):

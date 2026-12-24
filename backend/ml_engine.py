@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 os.environ.setdefault("LOKY_MAX_CPU_COUNT", "4")
 
@@ -43,6 +44,8 @@ from backend.config import (
     NUM_FEATURES,
 )
 from backend.dl_model import PyTorchChurnClassifier
+from backend.mlops import compute_monitoring_report, log_training_to_mlflow
+from backend.observability import metrics_collector
 from backend.schemas import (
     CustomerInput,
     PredictionResponse,
@@ -275,17 +278,29 @@ def _extract_positive_shap(raw_shap: Any, expected_value: Any) -> Tuple[np.ndarr
 
 
 class RetentionIQEngine:
-    """In-memory Deep Learning + ML inference, explainability, dynamic CSV training, and planning engine."""
+    """Tenant-scoped Deep Learning + ML inference, explainability, monitoring, and planning engine."""
 
-    def __init__(self) -> None:
+    def __init__(self, org_id: int = 1) -> None:
+        self.org_id = org_id
         self.bundle: Dict[str, Any] = {}
+        self.challenger_bundle: Optional[Dict[str, Any]] = None
+        self.baseline_holdout_df: Optional[pd.DataFrame] = None
+        self.baseline_probs: Optional[np.ndarray] = None
         self.explainers: Dict[str, Any] = {}
         self.feature_groups: List[Tuple[str, List[int]]] = []
         self._load_or_train_default()
 
+    def _org_bundle_path(self) -> Path:
+        if self.org_id == 1:
+            return BUNDLE_PATH
+        return ARTIFACTS_DIR / f"retentioniq_org_{self.org_id}.joblib"
+
     def _load_or_train_default(self) -> None:
         ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
-        if BUNDLE_PATH.exists():
+        path = self._org_bundle_path()
+        if path.exists():
+            self.bundle = joblib.load(path)
+        elif BUNDLE_PATH.exists():
             self.bundle = joblib.load(BUNDLE_PATH)
         else:
             df = pd.read_csv(CLEAN_DATA_PATH)
@@ -300,6 +315,8 @@ class RetentionIQEngine:
             )
             joblib.dump(self.bundle, BUNDLE_PATH, compress=3)
 
+        self.baseline_holdout_df = self.bundle["holdout_df"].copy()
+        self.baseline_probs = self.bundle["holdout_df"]["pred_proba"].to_numpy(dtype=float)
         self.feature_groups = _build_feature_group_map(self.bundle["preprocessor"])
         self._init_explainers()
 
@@ -531,11 +548,24 @@ class RetentionIQEngine:
             "total_churners": int(y.sum()),
         }
 
-    def load_custom_csv(self, df_raw: pd.DataFrame, filename: str, industry: str = "Telecom") -> Dict[str, Any]:
-        """Adapt industry columns, clean records, and re-run supervised + unsupervised + CLV intelligence."""
+    def load_custom_csv(
+        self,
+        df_raw: pd.DataFrame,
+        filename: str,
+        industry: str = "Telecom",
+        retrain_mode: str = "evaluate_only",
+    ) -> Dict[str, Any]:
+        """Adapt industry columns, clean records, and score or run controlled challenger retraining.
+
+        retrain_mode:
+          - 'evaluate_only': Never overwrite production champion models; score & monitor drift only.
+          - 'propose_challenger': Train candidate challenger models for review/promotion (requires labeled data).
+          - 'promote_if_approved': Train and promote new champion (admin/manager action).
+        """
         df_adapted, quality = adapt_industry_dataframe(df_raw, industry=industry)
         has_target = ("Churn" in df_adapted.columns) or ("churn_label" in df_adapted.columns)
-        if has_target:
+
+        if has_target and retrain_mode in {"propose_challenger", "promote_if_approved"}:
             new_bundle = self._train_bundle_from_df(
                 df_adapted,
                 dataset_name=filename,
@@ -544,9 +574,32 @@ class RetentionIQEngine:
                 is_custom=True,
                 use_cached_cv=False,
             )
-            self.bundle = new_bundle
-            self.feature_groups = _build_feature_group_map(self.bundle["preprocessor"])
-            self._init_explainers()
+            run_id = log_training_to_mlflow(
+                org_id=self.org_id,
+                industry=industry,
+                champion_model=new_bundle["best_model"],
+                test_evaluations=new_bundle["test_evaluations"],
+                sample_size=new_bundle["total_dataset_rows"],
+            )
+            new_bundle["mlflow_run_id"] = run_id
+
+            if retrain_mode == "propose_challenger":
+                self.challenger_bundle = new_bundle
+                # Keep existing champion models active while exposing challenger metrics & cohort
+                self.bundle["data_quality"] = quality
+                self.bundle["challenger_summary"] = {
+                    "dataset": filename,
+                    "industry": industry,
+                    "best_model": new_bundle["best_model"],
+                    "metrics": new_bundle["test_evaluations"].get(new_bundle["best_model"], {}),
+                    "mlflow_run_id": run_id,
+                }
+            else:
+                self.bundle = new_bundle
+                self.challenger_bundle = None
+                self.feature_groups = _build_feature_group_map(self.bundle["preprocessor"])
+                self._init_explainers()
+                joblib.dump(self.bundle, self._org_bundle_path(), compress=3)
         else:
             df = engineer_features(df_adapted)
             X_trans = self.bundle["preprocessor"].transform(df[FEATURES])
@@ -555,7 +608,8 @@ class RetentionIQEngine:
                 scored_df[f"prob_{name}"] = clf.predict_proba(X_trans)[:, 1]
             best_model = self._resolve_model_name(None)
             scored_df["pred_proba"] = scored_df[f"prob_{best_model}"]
-            scored_df["churn_label"] = (scored_df["pred_proba"] >= 0.5).astype(int)
+            if "churn_label" not in scored_df.columns:
+                scored_df["churn_label"] = (scored_df["pred_proba"] >= 0.5).astype(int)
             scored_df, analytics_payload = compute_unsupervised_and_clv(
                 scored_df,
                 X_trans,
@@ -570,32 +624,62 @@ class RetentionIQEngine:
 
             self.bundle = {
                 **self.bundle,
-                "dataset_name": f"{filename} (Scored {industry} Cohort)",
+                "dataset_name": f"{filename} ({industry} — Champion Scored)",
                 "industry": industry,
                 "data_quality": quality,
                 "is_custom_dataset": True,
-                "has_ground_truth": False,
+                "has_ground_truth": bool(has_target),
                 "analytics": analytics_payload,
                 "holdout_df": scored_df,
                 "total_dataset_rows": int(len(scored_df)),
                 "test_rows": int(len(scored_df)),
-                "baseline_churn_rate": float(scored_df["pred_proba"].mean()),
-                "test_churn_rate": float(scored_df["pred_proba"].mean()),
+                "baseline_churn_rate": float(scored_df["churn_label"].mean()) if has_target else float(scored_df["pred_proba"].mean()),
+                "test_churn_rate": float(scored_df["churn_label"].mean()) if has_target else float(scored_df["pred_proba"].mean()),
                 "total_churners": int(scored_df["churn_label"].sum()),
                 "statistical_tests": compute_statistical_tests(scored_df),
                 "decile_lift_summary": compute_decile_summary(
-                    scored_df["pred_proba"].to_numpy(), scored_df["pred_proba"].to_numpy()
+                    scored_df["churn_label"].to_numpy() if has_target else scored_df["pred_proba"].to_numpy(),
+                    scored_df["pred_proba"].to_numpy(),
                 ),
             }
 
         return self.get_overview()
+
+    def promote_challenger(self) -> Dict[str, Any]:
+        """Promote the staged challenger bundle to production champion for this tenant."""
+        if self.challenger_bundle is None:
+            raise ValueError("No challenger model is currently staged for promotion.")
+        self.bundle = self.challenger_bundle
+        self.challenger_bundle = None
+        self.feature_groups = _build_feature_group_map(self.bundle["preprocessor"])
+        self._init_explainers()
+        joblib.dump(self.bundle, self._org_bundle_path(), compress=3)
+        return self.get_overview()
+
+    def get_monitoring(self) -> Dict[str, Any]:
+        base_df = self.baseline_holdout_df if self.baseline_holdout_df is not None else self.bundle["holdout_df"]
+        base_p = self.baseline_probs if self.baseline_probs is not None else self.bundle["holdout_df"]["pred_proba"].to_numpy(dtype=float)
+        cur_df = self.bundle["holdout_df"]
+        cur_p = cur_df["pred_proba"].to_numpy(dtype=float)
+        return compute_monitoring_report(
+            baseline_df=base_df,
+            current_df=cur_df,
+            baseline_probs=base_p,
+            current_probs=cur_p,
+            data_quality=self.bundle.get("data_quality", {}),
+        )
 
     def load_industry_sample(self, industry: str = "SaaS") -> Dict[str, Any]:
         """Generate and ingest a realistic demo dataset for a chosen industry."""
         if industry == "Telecom":
             return self.reset_default_dataset()
         df_demo = generate_industry_sample_csv(industry=industry, n_rows=450, seed=42)
-        return self.load_custom_csv(df_demo, filename=f"{industry}_Sample_Cohort.csv", industry=industry)
+        return self.load_custom_csv(
+            df_demo,
+            filename=f"{industry}_Sample_Cohort.csv",
+            industry=industry,
+            retrain_mode="promote_if_approved",
+        )
 
     def reset_default_dataset(self) -> Dict[str, Any]:
         """Restore the default IBM Telco dataset and cached/trained models."""
@@ -1124,11 +1208,11 @@ class RetentionIQEngine:
         }
 
 
-_engine_instance: Optional[RetentionIQEngine] = None
+_tenant_engines: Dict[int, RetentionIQEngine] = {}
 
 
-def get_engine() -> RetentionIQEngine:
-    global _engine_instance
-    if _engine_instance is None:
-        _engine_instance = RetentionIQEngine()
-    return _engine_instance
+def get_engine(org_id: int = 1) -> RetentionIQEngine:
+    oid = int(org_id)
+    if oid not in _tenant_engines:
+        _tenant_engines[oid] = RetentionIQEngine(org_id=oid)
+    return _tenant_engines[oid]

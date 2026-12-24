@@ -1,20 +1,37 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { Building2, CheckCircle2, Database, Download, FileSpreadsheet, Loader2, RotateCcw, UploadCloud } from 'lucide-react';
+import {
+  Activity,
+  Building2,
+  CheckCircle2,
+  Database,
+  Download,
+  FileSpreadsheet,
+  GitBranch,
+  Loader2,
+  RotateCcw,
+  UploadCloud,
+} from 'lucide-react';
 import { api } from '@/lib/api';
-import type { OverviewResponse } from '@/lib/types';
+import type { ModelRegistryItem, MonitoringReport, OverviewResponse } from '@/lib/types';
 
 interface Props {
   overview: OverviewResponse;
+  userRole?: string;
   onOverviewUpdate: (ov: OverviewResponse) => void;
 }
 
-export default function DataSourcesModule({ overview, onOverviewUpdate }: Props) {
+export default function DataSourcesModule({ overview, userRole = 'admin', onOverviewUpdate }: Props) {
   const [selectedIndustry, setSelectedIndustry] = useState(overview.industry || 'Telecom');
+  const [retrainMode, setRetrainMode] = useState<'evaluate_only' | 'propose_challenger' | 'promote_if_approved'>(
+    'evaluate_only'
+  );
   const [uploading, setUploading] = useState(false);
   const [sampleLoading, setSampleLoading] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const [registry, setRegistry] = useState<ModelRegistryItem[]>([]);
+  const [monitoring, setMonitoring] = useState<MonitoringReport | null>(null);
   const [history, setHistory] = useState<
     Array<{
       id: number;
@@ -42,26 +59,34 @@ export default function DataSourcesModule({ overview, onOverviewUpdate }: Props)
     csv_content: string;
   } | null>(null);
 
-  const loadHistory = async () => {
+  const canPromote = userRole === 'admin' || userRole === 'manager';
+
+  const loadMetadata = async () => {
     try {
-      const h = await api.ingestionHistory();
+      const [h, reg, mon] = await Promise.all([
+        api.ingestionHistory(),
+        api.mlopsRegistry(),
+        api.mlopsMonitoring(),
+      ]);
       setHistory(h);
+      setRegistry(reg);
+      setMonitoring(mon);
     } catch {
-      // ignore
+      // ignore transient metadata load errors
     }
   };
 
   useEffect(() => {
-    loadHistory();
+    loadMetadata();
   }, [overview.dataset]);
 
   const handleFullUpload = async (file: File) => {
     setUploading(true);
     setError('');
     try {
-      const ov = await api.uploadDataset(file, selectedIndustry);
+      const ov = await api.uploadDataset(file, selectedIndustry, retrainMode);
       onOverviewUpdate(ov);
-      await loadHistory();
+      await loadMetadata();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Upload failed');
     } finally {
@@ -76,11 +101,20 @@ export default function DataSourcesModule({ overview, onOverviewUpdate }: Props)
       const ov = await api.loadIndustrySample(ind);
       setSelectedIndustry(ind);
       onOverviewUpdate(ov);
-      await loadHistory();
+      await loadMetadata();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Industry switch failed');
     } finally {
       setSampleLoading(null);
+    }
+  };
+
+  const handleRollback = async (versionId: number) => {
+    try {
+      await api.rollbackModel(versionId);
+      await loadMetadata();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Rollback failed');
     }
   };
 
@@ -123,16 +157,16 @@ export default function DataSourcesModule({ overview, onOverviewUpdate }: Props)
         </div>
       )}
 
-      {/* Multi-Industry Adapter Switcher */}
+      {/* Multi-Industry Adapters & Controlled CSV Ingestion */}
       <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
           <div>
             <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
               <Building2 className="w-5 h-5 text-indigo-600" />
-              Multi-Industry Adapters &amp; CSV Data Ingestion
+              Multi-Industry Adapters &amp; Controlled Data Ingestion
             </h2>
             <p className="text-xs text-slate-500">
-              One unified platform across Telecom, SaaS, E-commerce, Banking, and EdTech — click any industry demo or upload your own CSV.
+              Upload CSVs safely — production champion models are never overwritten automatically unless promoted by a manager/admin.
             </p>
           </div>
           <button
@@ -174,27 +208,42 @@ export default function DataSourcesModule({ overview, onOverviewUpdate }: Props)
           })}
         </div>
 
-        {/* Upload CSV + Data Quality Card */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pt-2">
           <div className="lg:col-span-6 p-5 rounded-xl bg-slate-50 border border-slate-200 space-y-3 text-xs">
-            <div className="font-bold text-slate-900">Upload Full Dataset to Re-Analyze &amp; Train</div>
-            <div className="flex items-center gap-3">
-              <label className="font-semibold text-slate-600">Industry Mapping:</label>
-              <select
-                value={selectedIndustry}
-                onChange={(e) => setSelectedIndustry(e.target.value)}
-                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium"
-              >
-                {['Telecom', 'SaaS', 'E-commerce', 'Banking', 'EdTech'].map((ind) => (
-                  <option key={ind} value={ind}>
-                    {ind}
-                  </option>
-                ))}
-              </select>
+            <div className="font-bold text-slate-900">Upload Customer CSV</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="font-semibold text-slate-600 block mb-1">Industry Mapping:</label>
+                <select
+                  value={selectedIndustry}
+                  onChange={(e) => setSelectedIndustry(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium"
+                >
+                  {['Telecom', 'SaaS', 'E-commerce', 'Banking', 'EdTech'].map((ind) => (
+                    <option key={ind} value={ind}>
+                      {ind}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="font-semibold text-slate-600 block mb-1">Model Update Policy:</label>
+                <select
+                  value={retrainMode}
+                  onChange={(e) =>
+                    setRetrainMode(e.target.value as 'evaluate_only' | 'propose_challenger' | 'promote_if_approved')
+                  }
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium"
+                >
+                  <option value="evaluate_only">Score Only (Keep Champion)</option>
+                  <option value="propose_challenger">Stage Challenger for Review</option>
+                  {canPromote && <option value="promote_if_approved">Train &amp; Promote (Admin/Mgr)</option>}
+                </select>
+              </div>
             </div>
             <label className="flex items-center justify-center gap-2 p-4 rounded-xl border-2 border-dashed border-indigo-300 bg-white hover:bg-indigo-50/40 cursor-pointer font-semibold text-indigo-700">
               {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <UploadCloud className="w-4 h-4" />}
-              <span>{uploading ? 'Cleaning Data & Evaluating Models...' : 'Choose Customer CSV File'}</span>
+              <span>{uploading ? 'Validating & Scoring...' : 'Choose Customer CSV File'}</span>
               <input
                 type="file"
                 accept=".csv"
@@ -232,6 +281,90 @@ export default function DataSourcesModule({ overview, onOverviewUpdate }: Props)
         </div>
       </section>
 
+      {/* MLOps Drift Monitoring & Model Registry */}
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3 text-xs">
+          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+              <Activity className="w-4 h-4 text-indigo-600" /> Live Model &amp; Drift Monitoring
+            </h3>
+          </div>
+          {monitoring && (
+            <div className="space-y-2.5">
+              <div className="flex justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                <span className="font-semibold text-slate-700">Max Feature Drift (PSI)</span>
+                <span className="font-mono font-bold text-slate-900">{monitoring.max_feature_psi}</span>
+              </div>
+              <div className="flex justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                <span className="font-semibold text-slate-700">Prediction Drift (PSI)</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {monitoring.prediction_drift.psi} ({monitoring.prediction_drift.status})
+                </span>
+              </div>
+              <div className="flex justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                <span className="font-semibold text-slate-700">Avg API / ML Latency</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {monitoring.telemetry.avg_api_latency_ms}ms / {monitoring.telemetry.avg_inference_latency_ms}ms
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3 text-xs">
+          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+              <GitBranch className="w-4 h-4 text-indigo-600" /> MLflow Model Registry &amp; Rollback
+            </h3>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left">
+              <thead>
+                <tr className="bg-slate-100 text-slate-700">
+                  <th className="p-2">Ver</th>
+                  <th className="p-2">Engine</th>
+                  <th className="p-2">Industry</th>
+                  <th className="p-2">Stage</th>
+                  <th className="p-2 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {registry.map((r) => (
+                  <tr key={r.id}>
+                    <td className="p-2 font-mono font-bold">v{r.version}</td>
+                    <td className="p-2">{r.model_name}</td>
+                    <td className="p-2">{r.industry}</td>
+                    <td className="p-2">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                          r.stage === 'champion'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : r.stage === 'challenger'
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {r.stage}
+                      </span>
+                    </td>
+                    <td className="p-2 text-right">
+                      {r.stage !== 'champion' && canPromote && (
+                        <button
+                          onClick={() => handleRollback(r.id)}
+                          className="px-2 py-1 rounded bg-indigo-50 text-indigo-700 font-semibold hover:bg-indigo-100 cursor-pointer"
+                        >
+                          Promote / Rollback
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
       {/* Batch Scoring */}
       <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
         <div className="border-b border-slate-100 pb-3">
@@ -239,11 +372,7 @@ export default function DataSourcesModule({ overview, onOverviewUpdate }: Props)
             <FileSpreadsheet className="w-5 h-5 text-indigo-600" />
             Quick Batch Risk Scoring (Export Call List)
           </h3>
-          <p className="text-xs text-slate-500">
-            Score a CSV file using the active winning engine ({overview.best_model}) and download a ranked outreach sheet.
-          </p>
         </div>
-
         <form onSubmit={handleBatchSubmit} className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end text-xs">
           <div className="md:col-span-6">
             <label className="flex items-center gap-3 px-4 py-2.5 rounded-xl border border-dashed border-slate-300 bg-slate-50 cursor-pointer text-slate-600">
@@ -322,7 +451,7 @@ export default function DataSourcesModule({ overview, onOverviewUpdate }: Props)
                 <th className="p-2.5">Dataset</th>
                 <th className="p-2.5">Industry</th>
                 <th className="p-2.5">Rows</th>
-                <th className="p-2.5">Winning Engine</th>
+                <th className="p-2.5">Champion Engine</th>
                 <th className="p-2.5">Leave Rate</th>
               </tr>
             </thead>
