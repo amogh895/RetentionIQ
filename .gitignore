@@ -34,3 +34,9 @@ Thumbs.db
 *~
 .vscode/
 .idea/
+
+# Full-Stack Runtime & Build Artifacts
+frontend/node_modules/
+frontend/dist/
+backend/artifacts/
+

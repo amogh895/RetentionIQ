@@ -1,0 +1,979 @@
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("LOKY_MAX_CPU_COUNT", "4")
+
+import json
+import math
+from typing import Any, Dict, List, Optional, Tuple
+
+import joblib
+import numpy as np
+import pandas as pd
+import shap
+from lightgbm import LGBMClassifier
+from scipy import stats
+from sklearn.calibration import calibration_curve
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    average_precision_score,
+    balanced_accuracy_score,
+    brier_score_loss,
+    confusion_matrix,
+    roc_auc_score,
+    roc_curve,
+)
+from sklearn.model_selection import StratifiedKFold, cross_validate, train_test_split
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from xgboost import XGBClassifier
+
+from backend.config import (
+    ARTIFACTS_DIR,
+    BUNDLE_PATH,
+    CAT_FEATURES,
+    CLEAN_DATA_PATH,
+    FEATURE_LABELS,
+    FEATURES,
+    METRICS_JSON_PATH,
+    NUM_FEATURES,
+)
+from backend.schemas import (
+    CustomerInput,
+    PredictionResponse,
+    ShapContribution,
+    SimulationPoint,
+    SimulationRequest,
+    SimulationResponse,
+)
+
+REQUIRED_INPUT_COLS = [
+    "gender",
+    "SeniorCitizen",
+    "Partner",
+    "Dependents",
+    "tenure",
+    "PhoneService",
+    "MultipleLines",
+    "InternetService",
+    "OnlineSecurity",
+    "OnlineBackup",
+    "DeviceProtection",
+    "TechSupport",
+    "StreamingTV",
+    "StreamingMovies",
+    "Contract",
+    "PaperlessBilling",
+    "PaymentMethod",
+    "MonthlyCharges",
+]
+
+
+def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Clean raw/input Telco records and compute derived RetentionIQ features."""
+    out = df.copy()
+
+    if "customerID" not in out.columns:
+        out["customerID"] = [f"CUST-{i+1:04d}" for i in range(len(out))]
+
+    # Normalize TotalCharges and track raw blank values
+    if "TotalCharges_is_blank" not in out.columns:
+        if "TotalCharges" in out.columns:
+            raw_tc = out["TotalCharges"]
+            is_space = raw_tc.astype(str).str.strip() == ""
+            is_zero_tenure = pd.to_numeric(out["tenure"], errors="coerce").fillna(0) == 0
+            out["TotalCharges_is_blank"] = (is_space | (raw_tc.isna() & is_zero_tenure)).astype(int)
+        else:
+            out["TotalCharges_is_blank"] = (pd.to_numeric(out["tenure"], errors="coerce").fillna(0) == 0).astype(int)
+
+    if "TotalCharges" not in out.columns:
+        out["TotalCharges"] = (
+            pd.to_numeric(out["MonthlyCharges"], errors="coerce").fillna(0.0)
+            * pd.to_numeric(out["tenure"], errors="coerce").fillna(0.0)
+        )
+    else:
+        raw_tc = out["TotalCharges"]
+        tc_clean = raw_tc.where(~raw_tc.astype(str).str.strip().isin(["", "nan", "None"]), np.nan)
+        tc_num = pd.to_numeric(tc_clean, errors="coerce")
+        fallback = (
+            pd.to_numeric(out["MonthlyCharges"], errors="coerce").fillna(0.0)
+            * pd.to_numeric(out["tenure"], errors="coerce").fillna(0.0)
+        )
+        is_explicit_blank = raw_tc.astype(str).str.strip() == ""
+        out["TotalCharges"] = np.where(is_explicit_blank, 0.0, tc_num.fillna(fallback)).astype(float)
+
+    out["tenure"] = pd.to_numeric(out["tenure"], errors="coerce").fillna(0).astype(int)
+    out["MonthlyCharges"] = pd.to_numeric(out["MonthlyCharges"], errors="coerce").fillna(0.0).astype(float)
+    out["SeniorCitizen"] = pd.to_numeric(out["SeniorCitizen"], errors="coerce").fillna(0).astype(int)
+
+    security_cols = ["OnlineSecurity", "OnlineBackup", "DeviceProtection", "TechSupport"]
+    streaming_cols = ["StreamingTV", "StreamingMovies"]
+
+    out["security_services_count"] = (out[security_cols] == "Yes").sum(axis=1).astype(int)
+    out["streaming_services_count"] = (out[streaming_cols] == "Yes").sum(axis=1).astype(int)
+    out["total_add_on_services"] = (out["security_services_count"] + out["streaming_services_count"]).astype(int)
+    out["monthly_to_total_ratio"] = (out["MonthlyCharges"] / (out["TotalCharges"] + 1.0)).round(4)
+    out["month_to_month_electronic_check"] = (
+        (out["Contract"] == "Month-to-month") & (out["PaymentMethod"] == "Electronic check")
+    ).astype(int)
+
+    # Parse churn target if present
+    if "churn_label" not in out.columns and "Churn" in out.columns:
+        churn_str = out["Churn"].astype(str).str.strip().str.lower()
+        out["churn_label"] = churn_str.isin(["yes", "1", "true"]).astype(int)
+    elif "churn_label" in out.columns:
+        out["churn_label"] = pd.to_numeric(out["churn_label"], errors="coerce").fillna(0).astype(int)
+
+    return out
+
+
+def compute_statistical_tests(df: pd.DataFrame, target_col: str = "churn_label") -> Dict[str, Any]:
+    """Compute Chi-square / Odds Ratio and Mann-Whitney U hypothesis tests for the active dataset."""
+    if target_col not in df.columns or df[target_col].nunique() < 2:
+        return {}
+
+    is_m2m = (df["Contract"] == "Month-to-month").astype(int)
+    tbl_m2m = pd.crosstab(is_m2m, df[target_col])
+    # Ensure full 2x2 table with Haldane correction if any cell is 0
+    a = float(tbl_m2m.get(1, {}).get(1, 0))
+    b = float(tbl_m2m.get(0, {}).get(1, 0))
+    c = float(tbl_m2m.get(1, {}).get(0, 0))
+    d = float(tbl_m2m.get(0, {}).get(0, 0))
+    if min(a, b, c, d) == 0:
+        a, b, c, d = a + 0.5, b + 0.5, c + 0.5, d + 0.5
+
+    chi2_m2m, p_m2m, _, _ = stats.chi2_contingency([[d, c], [b, a]])
+    or_m2m = (a * d) / (b * c)
+    se_or = math.sqrt(1 / a + 1 / b + 1 / c + 1 / d)
+    ci_lower_m2m = math.exp(math.log(or_m2m) - 1.96 * se_or)
+    ci_upper_m2m = math.exp(math.log(or_m2m) + 1.96 * se_or)
+
+    retained_tenure = df[df[target_col] == 0]["tenure"]
+    churn_tenure = df[df[target_col] == 1]["tenure"]
+    u_tenure, p_tenure = stats.mannwhitneyu(retained_tenure, churn_tenure, alternative="two-sided")
+    rank_bis_tenure = 1 - (2 * u_tenure) / (len(retained_tenure) * len(churn_tenure))
+
+    retained_mc = df[df[target_col] == 0]["MonthlyCharges"]
+    churn_mc = df[df[target_col] == 1]["MonthlyCharges"]
+    u_mc, p_mc = stats.mannwhitneyu(retained_mc, churn_mc, alternative="two-sided")
+    rank_bis_mc = 1 - (2 * u_mc) / (len(retained_mc) * len(churn_mc))
+
+    return {
+        "contract_test": {
+            "chi2": float(chi2_m2m),
+            "p_value": float(p_m2m),
+            "odds_ratio": float(or_m2m),
+            "ci_95": [float(ci_lower_m2m), float(ci_upper_m2m)],
+            "m2m_churn_rate": float(a / (a + b)),
+            "long_term_churn_rate": float(c / (c + d)),
+        },
+        "tenure_test": {
+            "u_stat": float(u_tenure),
+            "p_value": float(p_tenure),
+            "rank_biserial_effect": float(rank_bis_tenure),
+            "median_retained": float(retained_tenure.median()),
+            "median_churn": float(churn_tenure.median()),
+        },
+        "monthly_charges_test": {
+            "u_stat": float(u_mc),
+            "p_value": float(p_mc),
+            "rank_biserial_effect": float(rank_bis_mc),
+            "median_retained": float(retained_mc.median()),
+            "median_churn": float(churn_mc.median()),
+        },
+    }
+
+
+def compute_decile_summary(y_true: np.ndarray, proba: np.ndarray) -> List[Dict[str, Any]]:
+    """Rank observations by predicted churn probability into deciles and compute lift & cumulative gains."""
+    tmp = pd.DataFrame({"actual": y_true.astype(float), "pred_proba": proba.astype(float)})
+    tmp = tmp.sort_values("pred_proba", ascending=False).reset_index(drop=True)
+    n_bins = min(10, len(tmp))
+    labels = [f"D{i}" for i in range(1, n_bins + 1)]
+    tmp["decile"] = pd.qcut(tmp.index, q=n_bins, labels=labels).astype(str)
+
+    baseline_rate = float(tmp["actual"].mean()) or 1e-6
+    total_churners = float(tmp["actual"].sum()) or 1e-6
+    cum_churners = 0.0
+    rows: List[Dict[str, Any]] = []
+    for idx_d, d in enumerate(labels):
+        d_data = tmp[tmp["decile"] == d]
+        n_cust = len(d_data)
+        d_churners = float(d_data["actual"].sum())
+        d_rate = d_churners / max(1, n_cust)
+        cum_churners += d_churners
+        rows.append(
+            {
+                "decile": d,
+                "customers": int(n_cust),
+                "churners": int(round(d_churners)),
+                "churn_rate": float(d_rate),
+                "capture_pct": float(d_churners / total_churners),
+                "lift": float(d_rate / baseline_rate),
+                "cum_churners": int(round(cum_churners)),
+                "cum_gains_pct": float((cum_churners / total_churners) * 100.0),
+                "cum_customers_pct": float(((idx_d + 1) / n_bins) * 100.0),
+            }
+        )
+    return rows
+
+
+def _build_feature_group_map(preprocessor: ColumnTransformer) -> List[Tuple[str, List[int]]]:
+    """Map transformed feature matrix column indices back to original feature names."""
+    groups: List[Tuple[str, List[int]]] = []
+    idx = 0
+    for feat in NUM_FEATURES:
+        groups.append((feat, [idx]))
+        idx += 1
+
+    ohe: OneHotEncoder = preprocessor.named_transformers_["cat"]
+    for i, feat in enumerate(CAT_FEATURES):
+        n_cats = len(ohe.categories_[i])
+        has_drop = ohe.drop_idx_ is not None and ohe.drop_idx_[i] is not None
+        width = n_cats - (1 if has_drop else 0)
+        col_indices = list(range(idx, idx + width))
+        groups.append((feat, col_indices))
+        idx += width
+    return groups
+
+
+def _extract_positive_shap(raw_shap: Any, expected_value: Any) -> Tuple[np.ndarray, float]:
+    """Normalize SHAP output across TreeExplainer versions into (2D positive array, scalar base value)."""
+    if isinstance(raw_shap, list):
+        sv = np.asarray(raw_shap[1], dtype=float)
+    else:
+        arr = np.asarray(raw_shap, dtype=float)
+        if arr.ndim == 3:
+            sv = arr[:, :, 1]
+        else:
+            sv = arr
+
+    if isinstance(expected_value, (list, tuple, np.ndarray)):
+        ev_arr = np.asarray(expected_value, dtype=float).ravel()
+        base_val = float(ev_arr[1] if len(ev_arr) > 1 else ev_arr[0])
+    else:
+        base_val = float(expected_value)
+    return sv, base_val
+
+
+class RetentionIQEngine:
+    """In-memory ML inference, SHAP explainability, dynamic dataset training, and policy engine."""
+
+    def __init__(self) -> None:
+        self.bundle: Dict[str, Any] = {}
+        self.explainers: Dict[str, Any] = {}
+        self.feature_groups: List[Tuple[str, List[int]]] = []
+        self._load_or_train_default()
+
+    def _load_or_train_default(self) -> None:
+        ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+        if BUNDLE_PATH.exists():
+            loaded = joblib.load(BUNDLE_PATH)
+            # Backfill new metadata fields cleanly if loading older cached bundle
+            if "dataset_name" not in loaded:
+                loaded["dataset_name"] = "Telco-Customer-Churn-Cleaned.csv (Default IBM Telco)"
+                loaded["is_custom_dataset"] = False
+                loaded["has_ground_truth"] = True
+            self.bundle = loaded
+        else:
+            df = pd.read_csv(CLEAN_DATA_PATH)
+            self.bundle = self._train_bundle_from_df(
+                df,
+                dataset_name="Telco-Customer-Churn-Cleaned.csv (Default IBM Telco)",
+                is_custom=False,
+                use_cached_cv=True,
+            )
+            joblib.dump(self.bundle, BUNDLE_PATH, compress=3)
+
+        self.feature_groups = _build_feature_group_map(self.bundle["preprocessor"])
+        self._init_explainers()
+
+    def _init_explainers(self) -> None:
+        self.explainers = {
+            "LightGBM": shap.TreeExplainer(self.bundle["models"]["LightGBM"]),
+        }
+
+    def _get_explainer(self, model_name: str) -> Any:
+        if model_name not in self.explainers:
+            self.explainers[model_name] = shap.TreeExplainer(self.bundle["models"][model_name])
+        return self.explainers[model_name]
+
+    def _train_bundle_from_df(
+        self,
+        df_raw: pd.DataFrame,
+        dataset_name: str,
+        is_custom: bool = False,
+        use_cached_cv: bool = False,
+    ) -> Dict[str, Any]:
+        missing = [c for c in REQUIRED_INPUT_COLS if c not in df_raw.columns]
+        if missing:
+            raise ValueError(f"CSV is missing required Telco feature columns: {', '.join(missing)}")
+
+        df = engineer_features(df_raw)
+        if "churn_label" not in df.columns:
+            raise ValueError("Labeled training requires a 'Churn' (Yes/No) or 'churn_label' (1/0) column.")
+        if len(df) < 30:
+            raise ValueError("Dataset must contain at least 30 rows to run stratified modeling and validation.")
+        if df["churn_label"].nunique() < 2 or df["churn_label"].value_counts().min() < 5:
+            raise ValueError("Dataset must contain at least 5 retained and 5 churned examples for stratified CV.")
+
+        X = df[FEATURES]
+        y = df["churn_label"].astype(int)
+
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=0.20, random_state=42, stratify=y
+        )
+
+        preprocessor = ColumnTransformer(
+            transformers=[
+                ("num", StandardScaler(), NUM_FEATURES),
+                (
+                    "cat",
+                    OneHotEncoder(drop="first", handle_unknown="ignore", sparse_output=False),
+                    CAT_FEATURES,
+                ),
+            ]
+        )
+
+        X_train_trans = preprocessor.fit_transform(X_train)
+        X_test_trans = preprocessor.transform(X_test)
+
+        models = {
+            "Logistic Regression": LogisticRegression(C=0.5, max_iter=1000, random_state=42),
+            "Random Forest": RandomForestClassifier(
+                n_estimators=100 if is_custom else 150,
+                max_depth=7,
+                min_samples_leaf=15,
+                random_state=42,
+                n_jobs=1,
+            ),
+            "XGBoost": XGBClassifier(
+                n_estimators=100 if is_custom else 120,
+                max_depth=4,
+                learning_rate=0.05,
+                subsample=0.8,
+                colsample_bytree=0.8,
+                eval_metric="logloss",
+                random_state=42,
+                n_jobs=2,
+            ),
+            "LightGBM": LGBMClassifier(
+                n_estimators=100 if is_custom else 120,
+                num_leaves=24,
+                learning_rate=0.05,
+                subsample=0.8,
+                random_state=42,
+                n_jobs=1,
+                verbose=-1,
+            ),
+        }
+
+        target_splits = 3 if is_custom else 5
+        n_splits = min(target_splits, int(y_train.value_counts().min()))
+        cv = StratifiedKFold(n_splits=max(2, n_splits), shuffle=True, random_state=42)
+        cv_results: Dict[str, Any] = {}
+        test_eval: Dict[str, Any] = {}
+        test_probas: Dict[str, np.ndarray] = {}
+
+        existing_metrics: Dict[str, Any] = {}
+        if use_cached_cv and METRICS_JSON_PATH.exists():
+            with open(METRICS_JSON_PATH, "r", encoding="utf-8") as f:
+                existing_metrics = json.load(f)
+
+        for name, clf in models.items():
+            if use_cached_cv and existing_metrics.get("cv_results", {}).get(name):
+                cv_results[name] = existing_metrics["cv_results"][name]
+            else:
+                scores = cross_validate(
+                    clf,
+                    X_train_trans,
+                    y_train,
+                    cv=cv,
+                    scoring=["roc_auc", "average_precision", "balanced_accuracy", "neg_brier_score"],
+                    n_jobs=1,
+                )
+                cv_results[name] = {
+                    "cv_roc_auc_mean": float(scores["test_roc_auc"].mean()),
+                    "cv_roc_auc_std": float(scores["test_roc_auc"].std()),
+                    "cv_pr_auc_mean": float(scores["test_average_precision"].mean()),
+                    "cv_pr_auc_std": float(scores["test_average_precision"].std()),
+                    "cv_bal_acc_mean": float(scores["test_balanced_accuracy"].mean()),
+                    "cv_brier_mean": float(-scores["test_neg_brier_score"].mean()),
+                }
+
+            clf.fit(X_train_trans, y_train)
+            proba = clf.predict_proba(X_test_trans)[:, 1]
+            test_probas[name] = proba
+            pred = (proba >= 0.5).astype(int)
+            cm = confusion_matrix(y_test, pred, labels=[0, 1])
+
+            test_eval[name] = {
+                "roc_auc": float(roc_auc_score(y_test, proba)),
+                "pr_auc": float(average_precision_score(y_test, proba)),
+                "brier_score": float(brier_score_loss(y_test, proba)),
+                "balanced_accuracy": float(balanced_accuracy_score(y_test, pred)),
+                "tn": int(cm[0, 0]),
+                "fp": int(cm[0, 1]),
+                "fn": int(cm[1, 0]),
+                "tp": int(cm[1, 1]),
+            }
+
+        holdout_df = df.loc[X_test.index].copy().reset_index(drop=True)
+        for name, proba in test_probas.items():
+            holdout_df[f"prob_{name}"] = proba
+
+        holdout_df["pred_proba"] = holdout_df["prob_LightGBM"]
+        holdout_df = holdout_df.sort_values("pred_proba", ascending=False).reset_index(drop=True)
+        n_deciles = min(10, len(holdout_df))
+        holdout_df["decile"] = pd.qcut(
+            holdout_df.index, q=n_deciles, labels=[f"D{i}" for i in range(1, n_deciles + 1)]
+        ).astype(str)
+
+        stat_tests = (
+            existing_metrics["statistical_tests"]
+            if (use_cached_cv and existing_metrics.get("statistical_tests"))
+            else compute_statistical_tests(df)
+        )
+        decile_summary = compute_decile_summary(holdout_df["churn_label"].to_numpy(), holdout_df["pred_proba"].to_numpy())
+
+        return {
+            "dataset_name": dataset_name,
+            "is_custom_dataset": is_custom,
+            "has_ground_truth": True,
+            "preprocessor": preprocessor,
+            "models": models,
+            "X_train_mean": X_train_trans.mean(axis=0),
+            "cv_results": cv_results,
+            "test_evaluations": test_eval,
+            "statistical_tests": stat_tests,
+            "decile_lift_summary": decile_summary,
+            "holdout_df": holdout_df,
+            "total_dataset_rows": int(len(df)),
+            "train_rows": int(len(X_train)),
+            "test_rows": int(len(X_test)),
+            "baseline_churn_rate": float(y.mean()),
+            "test_churn_rate": float(y_test.mean()),
+            "total_churners": int(y.sum()),
+        }
+
+    def load_custom_csv(self, df_raw: pd.DataFrame, filename: str) -> Dict[str, Any]:
+        """Reconfigure the entire analytics engine around a newly uploaded CSV file."""
+        has_target = ("Churn" in df_raw.columns) or ("churn_label" in df_raw.columns)
+        if has_target:
+            new_bundle = self._train_bundle_from_df(
+                df_raw,
+                dataset_name=filename,
+                is_custom=True,
+                use_cached_cv=False,
+            )
+            self.bundle = new_bundle
+            self.feature_groups = _build_feature_group_map(self.bundle["preprocessor"])
+            self._init_explainers()
+        else:
+            # Unlabeled scoring CSV: keep current trained models & score every row as active cohort
+            missing = [c for c in REQUIRED_INPUT_COLS if c not in df_raw.columns]
+            if missing:
+                raise ValueError(f"CSV is missing required Telco feature columns: {', '.join(missing)}")
+            df = engineer_features(df_raw)
+            X_trans = self.bundle["preprocessor"].transform(df[FEATURES])
+            scored_df = df.copy().reset_index(drop=True)
+            for name, clf in self.bundle["models"].items():
+                scored_df[f"prob_{name}"] = clf.predict_proba(X_trans)[:, 1]
+            scored_df["pred_proba"] = scored_df["prob_LightGBM"]
+            scored_df["churn_label"] = (scored_df["pred_proba"] >= 0.5).astype(int)
+            scored_df = scored_df.sort_values("pred_proba", ascending=False).reset_index(drop=True)
+            n_deciles = min(10, len(scored_df))
+            scored_df["decile"] = pd.qcut(
+                scored_df.index, q=n_deciles, labels=[f"D{i}" for i in range(1, n_deciles + 1)]
+            ).astype(str)
+
+            self.bundle = {
+                **self.bundle,
+                "dataset_name": f"{filename} (Unlabeled Scoring Cohort)",
+                "is_custom_dataset": True,
+                "has_ground_truth": False,
+                "holdout_df": scored_df,
+                "total_dataset_rows": int(len(scored_df)),
+                "test_rows": int(len(scored_df)),
+                "baseline_churn_rate": float(scored_df["pred_proba"].mean()),
+                "test_churn_rate": float(scored_df["pred_proba"].mean()),
+                "total_churners": int(scored_df["churn_label"].sum()),
+                "statistical_tests": compute_statistical_tests(scored_df),
+                "decile_lift_summary": compute_decile_summary(
+                    scored_df["pred_proba"].to_numpy(), scored_df["pred_proba"].to_numpy()
+                ),
+            }
+
+        return self.get_overview()
+
+    def reset_default_dataset(self) -> Dict[str, Any]:
+        """Restore the default IBM Telco dataset and cached/trained models."""
+        if BUNDLE_PATH.exists():
+            self.bundle = joblib.load(BUNDLE_PATH)
+            if "dataset_name" not in self.bundle:
+                self.bundle["dataset_name"] = "Telco-Customer-Churn-Cleaned.csv (Default IBM Telco)"
+                self.bundle["is_custom_dataset"] = False
+                self.bundle["has_ground_truth"] = True
+        else:
+            df = pd.read_csv(CLEAN_DATA_PATH)
+            self.bundle = self._train_bundle_from_df(
+                df,
+                dataset_name="Telco-Customer-Churn-Cleaned.csv (Default IBM Telco)",
+                is_custom=False,
+                use_cached_cv=True,
+            )
+            joblib.dump(self.bundle, BUNDLE_PATH, compress=3)
+
+        self.feature_groups = _build_feature_group_map(self.bundle["preprocessor"])
+        self._init_explainers()
+        return self.get_overview()
+
+    def get_overview(self, active_model: str = "LightGBM") -> Dict[str, Any]:
+        holdout_df: pd.DataFrame = self.bundle["holdout_df"]
+        has_gt = bool(self.bundle.get("has_ground_truth", True))
+        if active_model not in self.bundle["models"]:
+            active_model = "LightGBM"
+
+        sim = self.simulate_policy(SimulationRequest(model_name=active_model))  # type: ignore[arg-type]
+        y_true = holdout_df["churn_label"].to_numpy(dtype=int)
+
+        roc_curves: Dict[str, List[Dict[str, float]]] = {}
+        calibration_curves: Dict[str, List[Dict[str, float]]] = {}
+        global_importance: Dict[str, List[Dict[str, Any]]] = {}
+        decile_by_model: Dict[str, List[Dict[str, Any]]] = {}
+
+        n_cal_bins = min(8, max(2, len(y_true) // 25))
+        for name, clf in self.bundle["models"].items():
+            proba = holdout_df[f"prob_{name}"].to_numpy(dtype=float)
+
+            if has_gt and len(np.unique(y_true)) > 1:
+                fpr, tpr, _ = roc_curve(y_true, proba)
+                idx = np.linspace(0, len(fpr) - 1, min(32, len(fpr)), dtype=int)
+                roc_curves[name] = [
+                    {"fpr": round(float(fpr[i]), 4), "tpr": round(float(tpr[i]), 4)} for i in idx
+                ]
+
+                prob_true, prob_pred = calibration_curve(y_true, proba, n_bins=n_cal_bins, strategy="uniform")
+                calibration_curves[name] = [
+                    {"pred": round(float(pp), 4), "true": round(float(pt), 4)}
+                    for pp, pt in zip(prob_pred, prob_true)
+                ]
+                decile_by_model[name] = compute_decile_summary(y_true, proba)
+            else:
+                roc_curves[name] = []
+                calibration_curves[name] = []
+                decile_by_model[name] = compute_decile_summary(proba, proba)
+
+            if name == "Logistic Regression":
+                raw_imp = np.abs(clf.coef_[0])
+            else:
+                raw_imp = np.asarray(clf.feature_importances_, dtype=float)
+
+            grouped: List[Dict[str, Any]] = []
+            total_imp = float(np.sum(raw_imp)) or 1.0
+            for feat, indices in self.feature_groups:
+                score = float(np.sum(raw_imp[indices])) / total_imp
+                grouped.append(
+                    {
+                        "feature": feat,
+                        "label": FEATURE_LABELS.get(feat, feat),
+                        "importance": round(score * 100.0, 2),
+                    }
+                )
+            grouped.sort(key=lambda x: x["importance"], reverse=True)
+            global_importance[name] = grouped[:10]
+
+        metric_col = "churn_label" if has_gt else f"prob_{active_model}"
+
+        def _segment_rates(col: str) -> List[Dict[str, Any]]:
+            grp = (
+                holdout_df.groupby(col, observed=False)[metric_col]
+                .agg(["count", "mean"])
+                .reset_index()
+            )
+            return [
+                {
+                    "name": str(r[col]),
+                    "count": int(r["count"]),
+                    "churn_rate": round(float(r["mean"]) * 100.0, 1),
+                }
+                for _, r in grp.sort_values("mean", ascending=False).iterrows()
+            ]
+
+        sec_bucket = holdout_df["security_services_count"].clip(upper=3).astype(str).replace({"3": "3+"})
+        sec_df = (
+            holdout_df.assign(sec_bucket=sec_bucket)
+            .groupby("sec_bucket")[metric_col]
+            .agg(["count", "mean"])
+            .reset_index()
+        )
+        sec_rates = [
+            {
+                "name": f"{r['sec_bucket']} Add-ons",
+                "count": int(r["count"]),
+                "churn_rate": round(float(r["mean"]) * 100.0, 1),
+            }
+            for _, r in sec_df.sort_values("sec_bucket").iterrows()
+        ]
+
+        active_proba = holdout_df[f"prob_{active_model}"]
+        return {
+            "project_name": "RetentionIQ",
+            "dataset": self.bundle.get("dataset_name", "IBM Telco Customer Churn"),
+            "is_custom_dataset": bool(self.bundle.get("is_custom_dataset", False)),
+            "has_ground_truth": has_gt,
+            "sample_size_total": self.bundle["total_dataset_rows"],
+            "train_samples": self.bundle["train_rows"],
+            "test_samples": self.bundle["test_rows"],
+            "total_churners": self.bundle["total_churners"],
+            "baseline_churn_rate": self.bundle["baseline_churn_rate"],
+            "test_churn_rate": self.bundle["test_churn_rate"],
+            "available_models": list(self.bundle["models"].keys()),
+            "default_model": active_model,
+            "statistical_tests": self.bundle["statistical_tests"],
+            "cv_results": self.bundle["cv_results"],
+            "test_evaluations": self.bundle["test_evaluations"],
+            "decile_lift_summary": decile_by_model.get(active_model, self.bundle["decile_lift_summary"]),
+            "decile_by_model": decile_by_model,
+            "default_simulation": sim.model_dump(),
+            "roc_curves": roc_curves,
+            "calibration_curves": calibration_curves,
+            "global_importance": global_importance,
+            "segment_drivers": {
+                "contract": _segment_rates("Contract"),
+                "payment": _segment_rates("PaymentMethod"),
+                "internet": _segment_rates("InternetService"),
+                "security": sec_rates,
+            },
+            "tier_counts": {
+                "low": int((active_proba < 0.25).sum()),
+                "moderate": int(((active_proba >= 0.25) & (active_proba < 0.45)).sum()),
+                "high": int((active_proba >= 0.45).sum()),
+            },
+        }
+
+    def _compute_shap_contributions(
+        self, model_name: str, row_raw: pd.Series, row_trans: np.ndarray
+    ) -> Tuple[List[ShapContribution], float]:
+        if model_name == "Logistic Regression":
+            lr: LogisticRegression = self.bundle["models"]["Logistic Regression"]
+            x_mean = self.bundle["X_train_mean"]
+            sv_1d = (row_trans[0] - x_mean) * lr.coef_[0]
+            base_val = float(lr.intercept_[0] + np.dot(x_mean, lr.coef_[0]))
+        else:
+            explainer = self._get_explainer(model_name)
+            raw_sv = explainer.shap_values(row_trans)
+            sv_2d, base_val = _extract_positive_shap(raw_sv, explainer.expected_value)
+            sv_1d = sv_2d[0]
+
+        contributions: List[ShapContribution] = []
+        for feat, indices in self.feature_groups:
+            val_sum = float(np.sum(sv_1d[indices]))
+            raw_val = row_raw[feat]
+            if isinstance(raw_val, float):
+                val_str = f"{raw_val:.2f}"
+            else:
+                val_str = str(raw_val)
+            contributions.append(
+                ShapContribution(
+                    feature=feat,
+                    label=FEATURE_LABELS.get(feat, feat),
+                    value=val_str,
+                    shap_value=round(val_sum, 4),
+                    direction="increases_risk" if val_sum >= 0 else "reduces_risk",
+                )
+            )
+
+        contributions.sort(key=lambda c: abs(c.shap_value), reverse=True)
+        return contributions, base_val
+
+    def _build_playbook(self, row: pd.Series, prob: float) -> Tuple[str, str, str, List[str]]:
+        if prob < 0.25:
+            tier = "Tier 1: Low Risk (< 25%)"
+            level = "low"
+            action = "Organic Loyalty — Maintain standard billing lifecycle with zero retention concessions."
+        elif prob < 0.45:
+            tier = "Tier 2: Moderate Risk (25% – 45%)"
+            level = "moderate"
+            action = "Automated Digital Nudge — Send autopay enrollment credit & complimentary add-on trial."
+        else:
+            tier = "Tier 3: Priority At-Risk (≥ 45%)"
+            level = "high"
+            action = "Mandatory Outbound Retention Call — Deploy senior agent with contract lock-in & bundle offer."
+
+        playbook: List[str] = []
+        if row["Contract"] == "Month-to-month":
+            playbook.append("Offer 15% loyalty discount to migrate from Month-to-Month to a 1-Year contract lock-in.")
+        if row["PaymentMethod"] == "Electronic check":
+            playbook.append("Incentivize transition from Electronic Check to Bank/Card Autopay with a $10 one-time bill credit.")
+        if int(row["security_services_count"]) == 0 and row["InternetService"] != "No":
+            playbook.append("Bundle complimentary 3-month OnlineSecurity + TechSupport trial to build service stickiness.")
+        if row["InternetService"] == "Fiber optic" and float(row["MonthlyCharges"]) >= 75:
+            playbook.append("Audit Fiber Optic pricing sensitivity; offer speed-tier optimization or multi-service bundle rebate.")
+        if int(row["tenure"]) <= 12:
+            playbook.append("Trigger early-tenure (0–12 mo) onboarding concierge check-in to prevent early attrition.")
+        if not playbook:
+            playbook.append("Account exhibits resilient tenure and commitment signals; keep in passive monitoring queue.")
+
+        return tier, level, action, playbook
+
+    def predict_customer(self, payload: CustomerInput) -> PredictionResponse:
+        raw_dict = payload.model_dump(exclude={"model_name"})
+        df_one = engineer_features(pd.DataFrame([raw_dict]))
+        X_one = df_one[FEATURES]
+        X_trans = self.bundle["preprocessor"].transform(X_one)
+
+        all_probs: Dict[str, float] = {}
+        for name, clf in self.bundle["models"].items():
+            all_probs[name] = round(float(clf.predict_proba(X_trans)[0, 1]), 4)
+
+        active_model = payload.model_name
+        prob = all_probs[active_model]
+        clipped = min(max(prob, 1e-6), 1.0 - 1e-6)
+        log_odds = round(float(math.log(clipped / (1.0 - clipped))), 4)
+
+        row_raw = df_one.iloc[0]
+        shap_drivers, base_val = self._compute_shap_contributions(active_model, row_raw, X_trans)
+        tier, level, action, playbook = self._build_playbook(row_raw, prob)
+
+        engineered = {
+            "TotalCharges": round(float(row_raw["TotalCharges"]), 2),
+            "security_services_count": int(row_raw["security_services_count"]),
+            "streaming_services_count": int(row_raw["streaming_services_count"]),
+            "total_add_on_services": int(row_raw["total_add_on_services"]),
+            "monthly_to_total_ratio": float(row_raw["monthly_to_total_ratio"]),
+            "month_to_month_electronic_check": int(row_raw["month_to_month_electronic_check"]),
+        }
+
+        return PredictionResponse(
+            customerID=str(row_raw["customerID"]),
+            active_model=active_model,
+            churn_probability=prob,
+            log_odds=log_odds,
+            base_log_odds=round(base_val, 4),
+            risk_tier=tier,
+            risk_level=level,  # type: ignore[arg-type]
+            recommended_action=action,
+            estimated_expected_ltv_at_risk=round(prob * 650.0, 2),
+            all_model_probabilities=all_probs,
+            engineered_features=engineered,
+            shap_drivers=shap_drivers[:12],
+            retention_playbook=playbook,
+        )
+
+    def _eval_threshold(
+        self,
+        y_true: np.ndarray,
+        proba: np.ndarray,
+        th: float,
+        req: SimulationRequest,
+        capacity_limit: int,
+    ) -> SimulationPoint:
+        preds = (proba >= th).astype(int)
+        tn, fp, fn, tp = confusion_matrix(y_true, preds, labels=[0, 1]).ravel()
+        total_flagged = int(fp + tp)
+        overflow = max(0, total_flagged - capacity_limit)
+
+        baseline_lost = (int(tp) + int(fn)) * req.lost_ltv
+        intervention_cost = (
+            fp * req.outreach_cost
+            + fn * req.lost_ltv
+            + tp * req.tp_adjustment_cost
+            + (1.0 - req.recovery_rate) * tp * req.lost_ltv
+            + overflow * req.overflow_penalty
+        )
+        net_savings = baseline_lost - intervention_cost
+
+        return SimulationPoint(
+            threshold=round(float(th), 2),
+            net_savings=round(float(net_savings), 2),
+            cost_incurred=round(float(intervention_cost), 2),
+            total_flagged=total_flagged,
+            tp=int(tp),
+            fp=int(fp),
+            fn=int(fn),
+            tn=int(tn),
+            precision=round(float(tp / total_flagged), 4) if total_flagged > 0 else 0.0,
+            recall=round(float(tp / (tp + fn)), 4) if (tp + fn) > 0 else 0.0,
+            overflow=int(overflow),
+        )
+
+    def simulate_policy(self, req: SimulationRequest) -> SimulationResponse:
+        holdout_df: pd.DataFrame = self.bundle["holdout_df"]
+        y_true = holdout_df["churn_label"].to_numpy(dtype=int)
+        proba = holdout_df[f"prob_{req.model_name}"].to_numpy(dtype=float)
+
+        cohort_size = len(y_true)
+        total_churners = int(y_true.sum())
+        capacity_limit = int(req.capacity_pct * cohort_size)
+
+        thresholds = np.round(np.linspace(0.05, 0.95, 91), 2)
+        curve = [self._eval_threshold(y_true, proba, float(th), req, capacity_limit) for th in thresholds]
+        selected = self._eval_threshold(y_true, proba, req.threshold, req, capacity_limit)
+        naive_default = self._eval_threshold(y_true, proba, 0.50, req, capacity_limit)
+        optimal = max(curve, key=lambda p: p.net_savings)
+
+        return SimulationResponse(
+            model_name=req.model_name,
+            cohort_size=cohort_size,
+            total_churners=total_churners,
+            capacity_limit=capacity_limit,
+            selected=selected,
+            naive_default=naive_default,
+            optimal=optimal,
+            savings_delta_vs_naive=round(selected.net_savings - naive_default.net_savings, 2),
+            curve=curve,
+        )
+
+    def get_customers(
+        self,
+        model_name: str = "LightGBM",
+        search: Optional[str] = None,
+        risk_tier: Optional[str] = None,
+        contract: Optional[str] = None,
+        decile: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Dict[str, Any]:
+        df: pd.DataFrame = self.bundle["holdout_df"].copy()
+        prob_col = f"prob_{model_name}"
+        if prob_col not in df.columns:
+            prob_col = "prob_LightGBM"
+
+        df["active_prob"] = df[prob_col]
+        df = df.sort_values("active_prob", ascending=False).reset_index(drop=True)
+        n_deciles = min(10, max(1, len(df)))
+        df["active_decile"] = pd.qcut(
+            df.index, q=n_deciles, labels=[f"D{i}" for i in range(1, n_deciles + 1)]
+        ).astype(str)
+
+        def _tier(p: float) -> str:
+            if p >= 0.45:
+                return "high"
+            if p >= 0.25:
+                return "moderate"
+            return "low"
+
+        df["risk_level"] = df["active_prob"].apply(_tier)
+
+        if search:
+            q = search.strip().lower()
+            df = df[df["customerID"].str.lower().str.contains(q, na=False)]
+        if risk_tier and risk_tier != "all":
+            df = df[df["risk_level"] == risk_tier]
+        if contract and contract != "all":
+            df = df[df["Contract"] == contract]
+        if decile and decile != "all":
+            df = df[df["active_decile"] == decile]
+
+        total = len(df)
+        start = max(0, (page - 1) * page_size)
+        end = start + page_size
+        slice_df = df.iloc[start:end]
+
+        records = []
+        for _, r in slice_df.iterrows():
+            records.append(
+                {
+                    "customerID": str(r["customerID"]),
+                    "churn_probability": round(float(r["active_prob"]), 4),
+                    "actual_churn": int(r["churn_label"]),
+                    "decile": r["active_decile"],
+                    "risk_level": r["risk_level"],
+                    "gender": str(r["gender"]),
+                    "SeniorCitizen": int(r["SeniorCitizen"]),
+                    "Partner": str(r["Partner"]),
+                    "Dependents": str(r["Dependents"]),
+                    "tenure": int(r["tenure"]),
+                    "PhoneService": str(r["PhoneService"]),
+                    "MultipleLines": str(r["MultipleLines"]),
+                    "InternetService": str(r["InternetService"]),
+                    "OnlineSecurity": str(r["OnlineSecurity"]),
+                    "OnlineBackup": str(r["OnlineBackup"]),
+                    "DeviceProtection": str(r["DeviceProtection"]),
+                    "TechSupport": str(r["TechSupport"]),
+                    "StreamingTV": str(r["StreamingTV"]),
+                    "StreamingMovies": str(r["StreamingMovies"]),
+                    "Contract": str(r["Contract"]),
+                    "PaperlessBilling": str(r["PaperlessBilling"]),
+                    "PaymentMethod": str(r["PaymentMethod"]),
+                    "MonthlyCharges": round(float(r["MonthlyCharges"]), 2),
+                    "TotalCharges": round(float(r["TotalCharges"]), 2),
+                    "security_services_count": int(r["security_services_count"]),
+                }
+            )
+
+        return {
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": max(1, math.ceil(total / page_size)),
+            "items": records,
+        }
+
+    def score_batch_dataframe(
+        self, df_raw: pd.DataFrame, model_name: str = "LightGBM", threshold: float = 0.21
+    ) -> Dict[str, Any]:
+        missing = [c for c in REQUIRED_INPUT_COLS if c not in df_raw.columns]
+        if missing:
+            raise ValueError(f"Missing required columns in uploaded CSV: {', '.join(missing)}")
+
+        df_clean = engineer_features(df_raw)
+        X_trans = self.bundle["preprocessor"].transform(df_clean[FEATURES])
+        clf = self.bundle["models"][model_name]
+        probs = clf.predict_proba(X_trans)[:, 1]
+
+        df_clean["churn_probability"] = np.round(probs, 4)
+        df_clean["flagged_for_retention"] = (probs >= threshold).astype(int)
+        df_clean["risk_level"] = np.where(
+            probs >= 0.45, "Priority At-Risk", np.where(probs >= 0.25, "Moderate Risk", "Low Risk")
+        )
+        df_clean["expected_ltv_at_risk"] = np.round(probs * 650.0, 2)
+
+        df_sorted = df_clean.sort_values("churn_probability", ascending=False).reset_index(drop=True)
+
+        summary = {
+            "total_scored": int(len(df_sorted)),
+            "flagged_count": int(df_sorted["flagged_for_retention"].sum()),
+            "avg_churn_probability": round(float(probs.mean()), 4),
+            "high_risk_count": int((probs >= 0.45).sum()),
+            "moderate_risk_count": int(((probs >= 0.25) & (probs < 0.45)).sum()),
+            "low_risk_count": int((probs < 0.25).sum()),
+            "total_expected_ltv_at_risk": round(float(df_sorted["expected_ltv_at_risk"].sum()), 2),
+            "threshold_used": threshold,
+            "model_used": model_name,
+        }
+
+        preview_cols = [
+            "customerID",
+            "Contract",
+            "tenure",
+            "MonthlyCharges",
+            "PaymentMethod",
+            "InternetService",
+            "security_services_count",
+            "churn_probability",
+            "risk_level",
+            "flagged_for_retention",
+            "expected_ltv_at_risk",
+        ]
+        top_records = df_sorted[preview_cols].head(50).to_dict(orient="records")
+        csv_export = df_sorted[preview_cols].to_csv(index=False)
+
+        return {
+            "summary": summary,
+            "top_at_risk": top_records,
+            "csv_content": csv_export,
+        }
+
+
+_engine_instance: Optional[RetentionIQEngine] = None
+
+
+def get_engine() -> RetentionIQEngine:
+    global _engine_instance
+    if _engine_instance is None:
+        _engine_instance = RetentionIQEngine()
+    return _engine_instance

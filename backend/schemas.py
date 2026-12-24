@@ -1,0 +1,92 @@
+from typing import Dict, List, Literal, Optional, Union
+from pydantic import BaseModel, Field
+
+
+class CustomerInput(BaseModel):
+    customerID: Optional[str] = Field(default="SIM-1001", description="Optional subscriber ID")
+    gender: Literal["Female", "Male"] = "Female"
+    SeniorCitizen: Literal[0, 1] = 0
+    Partner: Literal["Yes", "No"] = "No"
+    Dependents: Literal["Yes", "No"] = "No"
+    tenure: int = Field(default=8, ge=0, le=100)
+    PhoneService: Literal["Yes", "No"] = "Yes"
+    MultipleLines: Literal["Yes", "No", "No phone service"] = "No"
+    InternetService: Literal["DSL", "Fiber optic", "No"] = "Fiber optic"
+    OnlineSecurity: Literal["Yes", "No", "No internet service"] = "No"
+    OnlineBackup: Literal["Yes", "No", "No internet service"] = "No"
+    DeviceProtection: Literal["Yes", "No", "No internet service"] = "No"
+    TechSupport: Literal["Yes", "No", "No internet service"] = "No"
+    StreamingTV: Literal["Yes", "No", "No internet service"] = "No"
+    StreamingMovies: Literal["Yes", "No", "No internet service"] = "No"
+    Contract: Literal["Month-to-month", "One year", "Two year"] = "Month-to-month"
+    PaperlessBilling: Literal["Yes", "No"] = "Yes"
+    PaymentMethod: Literal[
+        "Electronic check",
+        "Mailed check",
+        "Bank transfer (automatic)",
+        "Credit card (automatic)",
+    ] = "Electronic check"
+    MonthlyCharges: float = Field(default=85.0, ge=10.0, le=200.0)
+    TotalCharges: Optional[float] = Field(default=None, ge=0.0)
+    model_name: Literal["LightGBM", "XGBoost", "Random Forest", "Logistic Regression"] = "LightGBM"
+
+
+class ShapContribution(BaseModel):
+    feature: str
+    label: str
+    value: str
+    shap_value: float
+    direction: Literal["increases_risk", "reduces_risk"]
+
+
+class PredictionResponse(BaseModel):
+    customerID: str
+    active_model: str
+    churn_probability: float
+    log_odds: float
+    base_log_odds: float
+    risk_tier: str
+    risk_level: Literal["low", "moderate", "high"]
+    recommended_action: str
+    estimated_expected_ltv_at_risk: float
+    all_model_probabilities: Dict[str, float]
+    engineered_features: Dict[str, Union[float, int]]
+    shap_drivers: List[ShapContribution]
+    retention_playbook: List[str]
+
+
+class SimulationRequest(BaseModel):
+    threshold: float = Field(default=0.21, ge=0.05, le=0.95)
+    outreach_cost: float = Field(default=25.0, ge=0.0, le=200.0)
+    lost_ltv: float = Field(default=650.0, ge=50.0, le=5000.0)
+    tp_adjustment_cost: float = Field(default=60.0, ge=0.0, le=500.0)
+    recovery_rate: float = Field(default=0.45, ge=0.05, le=1.0)
+    capacity_pct: float = Field(default=0.30, ge=0.05, le=1.0)
+    overflow_penalty: float = Field(default=30.0, ge=0.0, le=200.0)
+    model_name: Literal["LightGBM", "XGBoost", "Random Forest", "Logistic Regression"] = "LightGBM"
+
+
+class SimulationPoint(BaseModel):
+    threshold: float
+    net_savings: float
+    cost_incurred: float
+    total_flagged: int
+    tp: int
+    fp: int
+    fn: int
+    tn: int
+    precision: float
+    recall: float
+    overflow: int
+
+
+class SimulationResponse(BaseModel):
+    model_name: str
+    cohort_size: int
+    total_churners: int
+    capacity_limit: int
+    selected: SimulationPoint
+    naive_default: SimulationPoint
+    optimal: SimulationPoint
+    savings_delta_vs_naive: float
+    curve: List[SimulationPoint]

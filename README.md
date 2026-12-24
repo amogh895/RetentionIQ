@@ -164,7 +164,43 @@ AMOGH_DIXIT_DATA_SCIENCE_ANALYTICS/
 
 ---
 
-## How to Reproduce
+## Live Full-Stack Web Application (FastAPI + React)
+
+RetentionIQ now includes a live, production-ready full-stack web application combining a FastAPI ML inference & SHAP backend (`backend/`) with a React + Vite + Tailwind CSS decision workbench (`frontend/`).
+
+### Capabilities
+- **Executive Overview & Benchmarks**: Real-time model comparison metrics across Logistic Regression, Random Forest, XGBoost, and LightGBM, decile lift rankings, and pipeline diagnostic charts.
+- **Live Customer Churn Predictor & SHAP Inspector (`POST /api/predict`)**: Real-time subscriber scoring across all 4 trained models, exact per-customer TreeExplainer SHAP feature attributions, expected LTV at risk, and automated retention playbooks.
+- **Policy & Cost Frontier Simulator (`POST /api/simulate-threshold`)**: Interactive decision threshold optimization and unit economics modeling (outreach cost, lost LTV, recovery rate, call center capacity) evaluated live over 1,409 holdout predictions.
+- **Priority Queue & Batch CSV Scoring (`GET /api/customers`, `POST /api/batch-predict`)**: Searchable/filterable retention priority queue with one-click SHAP inspection and bulk CSV scoring with downloadable results.
+
+### Run Locally (Single-Server Production Mode)
+```bash
+# 1. Install backend dependencies (if not already installed)
+pip install -r backend/requirements.txt
+
+# 2. Build the React frontend
+cd frontend
+npm install
+npm run build
+cd ..
+
+# 3. Start the live full-stack server (API + UI at http://127.0.0.1:8000)
+python run_app.py
+```
+
+### Run in Development Mode (Hot Module Reload)
+```bash
+# Terminal 1: FastAPI ML Backend
+uvicorn backend.main:app --reload --port 8000
+
+# Terminal 2: Vite React Dev Server (proxies /api and /evidence to :8000)
+cd frontend && npm run dev
+```
+
+---
+
+## How to Reproduce Analytical Pipeline
 
 ```bash
 # 1. Clean data and engineer features
@@ -177,5 +213,5 @@ python 02_ANALYSIS/scripts/run_retentioniq_pipeline.py
 python 02_ANALYSIS/scripts/generate_pdf_report.py
 ```
 
-To view the interactive dashboard:
+To view the standalone static snapshot dashboard:
 - Open [`02_ANALYSIS/dashboard_source/index.html`](02_ANALYSIS/dashboard_source/index.html) in any web browser.
