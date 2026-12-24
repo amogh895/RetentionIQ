@@ -1,0 +1,237 @@
+export interface ModelRanking {
+  name: string;
+  accuracy_score: number;
+  reliability_score: number;
+  is_selected: boolean;
+  is_deep_learning: boolean;
+}
+
+export interface DecileRow {
+  decile: string;
+  customers: number;
+  churners: number;
+  churn_rate: number;
+  capture_pct: number;
+  lift: number;
+  cum_churners: number;
+  cum_gains_pct: number;
+  cum_customers_pct: number;
+}
+
+export interface SegmentSummary {
+  segment: string;
+  customers: number;
+  avg_churn_risk_pct: number;
+  avg_monthly_bill: number;
+  avg_tenure_months: number;
+  total_revenue_at_risk: number;
+  anomaly_count: number;
+}
+
+export interface ClusterPoint {
+  customerID: string;
+  x: number;
+  y: number;
+  segment: string;
+  risk_pct: number;
+  is_anomaly: number;
+}
+
+export interface UpliftSummaryItem {
+  tier: string;
+  customers: number;
+  revenue_at_risk: number;
+  avg_clv: number;
+}
+
+export interface SurvivalPoint {
+  month: number;
+  survival_pct: number;
+}
+
+export interface OverviewResponse {
+  project_name: string;
+  dataset: string;
+  industry: string;
+  supported_industries: string[];
+  data_quality: {
+    industry?: string;
+    initial_rows?: number;
+    clean_rows?: number;
+    duplicates_removed?: number;
+    missing_imputed?: number;
+    mapped_columns?: Array<{ source: string; mapped_to: string }>;
+    has_churn_labels?: boolean;
+  };
+  analytics: {
+    segments: SegmentSummary[];
+    cluster_scatter: ClusterPoint[];
+    anomaly_summary: {
+      total_anomalies: number;
+      anomaly_rate_pct: number;
+      avg_anomaly_churn_pct: number;
+    };
+    clv_summary: {
+      total_clv: number;
+      total_revenue_at_risk: number;
+      avg_clv: number;
+      high_value_at_risk_count: number;
+    };
+    uplift_summary: UpliftSummaryItem[];
+    survival_curves: {
+      curves: Record<string, SurvivalPoint[]>;
+      median_retention_months: Record<string, number>;
+    };
+  };
+  is_custom_dataset: boolean;
+  has_ground_truth: boolean;
+  sample_size_total: number;
+  train_samples: number;
+  test_samples: number;
+  total_churners: number;
+  baseline_churn_rate: number;
+  test_churn_rate: number;
+  available_models: string[];
+  best_model: string;
+  best_model_accuracy_pct: number;
+  default_model: string;
+  model_rankings: ModelRanking[];
+  statistical_tests: {
+    contract_test?: {
+      odds_ratio: number;
+      m2m_churn_rate: number;
+      long_term_churn_rate: number;
+    };
+    tenure_test?: {
+      median_retained: number;
+      median_churn: number;
+    };
+    monthly_charges_test?: {
+      median_retained: number;
+      median_churn: number;
+    };
+  };
+  decile_lift_summary: DecileRow[];
+  default_simulation: SimulationResponse;
+  global_importance: Record<string, Array<{ feature: string; label: string; importance: number }>>;
+  segment_drivers: {
+    contract: Array<{ name: string; count: number; churn_rate: number }>;
+    payment: Array<{ name: string; count: number; churn_rate: number }>;
+    internet: Array<{ name: string; count: number; churn_rate: number }>;
+    security: Array<{ name: string; count: number; churn_rate: number }>;
+  };
+  tier_counts: { low: number; moderate: number; high: number };
+}
+
+export interface CustomerRecord {
+  customerID: string;
+  churn_probability: number;
+  actual_churn: number;
+  decile: string;
+  risk_level: 'low' | 'moderate' | 'high';
+  segment_name: string;
+  estimated_clv: number;
+  revenue_at_risk: number;
+  uplift_tier: string;
+  is_anomaly: number;
+  anomaly_score: number;
+  gender: 'Female' | 'Male';
+  SeniorCitizen: 0 | 1;
+  Partner: 'Yes' | 'No';
+  Dependents: 'Yes' | 'No';
+  tenure: number;
+  PhoneService: 'Yes' | 'No';
+  MultipleLines: 'Yes' | 'No' | 'No phone service';
+  InternetService: 'DSL' | 'Fiber optic' | 'No';
+  OnlineSecurity: 'Yes' | 'No' | 'No internet service';
+  OnlineBackup: 'Yes' | 'No' | 'No internet service';
+  DeviceProtection: 'Yes' | 'No' | 'No internet service';
+  TechSupport: 'Yes' | 'No' | 'No internet service';
+  StreamingTV: 'Yes' | 'No' | 'No internet service';
+  StreamingMovies: 'Yes' | 'No' | 'No internet service';
+  Contract: 'Month-to-month' | 'One year' | 'Two year';
+  PaperlessBilling: 'Yes' | 'No';
+  PaymentMethod: 'Electronic check' | 'Mailed check' | 'Bank transfer (automatic)' | 'Credit card (automatic)';
+  MonthlyCharges: number;
+  TotalCharges: number;
+  security_services_count: number;
+}
+
+export interface PredictionResponse {
+  customerID: string;
+  active_model: string;
+  churn_probability: number;
+  log_odds: number;
+  base_log_odds: number;
+  risk_tier: string;
+  risk_level: 'low' | 'moderate' | 'high';
+  recommended_action: string;
+  estimated_expected_ltv_at_risk: number;
+  all_model_probabilities: Record<string, number>;
+  engineered_features: Record<string, number>;
+  shap_drivers: Array<{
+    feature: string;
+    label: string;
+    value: string;
+    shap_value: number;
+    direction: 'increases_risk' | 'reduces_risk';
+  }>;
+  retention_playbook: string[];
+}
+
+export interface SimulationPoint {
+  threshold: number;
+  net_savings: number;
+  cost_incurred: number;
+  total_flagged: number;
+  tp: number;
+  fp: number;
+  fn: number;
+  tn: number;
+  precision: number;
+  recall: number;
+  overflow: number;
+}
+
+export interface SimulationResponse {
+  model_name: string;
+  cohort_size: number;
+  total_churners: number;
+  capacity_limit: number;
+  selected: SimulationPoint;
+  naive_default: SimulationPoint;
+  optimal: SimulationPoint;
+  savings_delta_vs_naive: number;
+  curve: SimulationPoint[];
+}
+
+export interface CampaignItem {
+  id: number;
+  name: string;
+  target_segment: string;
+  offer_type: string;
+  budget: number;
+  target_count: number;
+  projected_savings: number;
+  roi_pct: number;
+  status: string;
+  created_at?: string;
+}
+
+export interface WorkflowItem {
+  id: number;
+  customer_id: string;
+  industry: string;
+  risk_score_pct: number;
+  clv_at_risk: number;
+  segment_name: string;
+  risk_summary: string;
+  recommended_strategy: string;
+  draft_subject: string;
+  draft_message: string;
+  n8n_payload: Record<string, unknown>;
+  status: 'pending_approval' | 'approved_executed' | 'rejected';
+  outcome: 'pending' | 'retained' | 'churned';
+  agent_trace?: string[];
+  n8n_delivery?: string;
+}
