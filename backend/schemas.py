@@ -106,3 +106,24 @@ class SimulationResponse(BaseModel):
     optimal: SimulationPoint
     savings_delta_vs_naive: float
     curve: List[SimulationPoint]
+
+
+class CampaignCreate(BaseModel):
+    name: str = Field(min_length=3, max_length=160)
+    target_segment: str = Field(default="All High Risk")
+    offer_type: str = Field(min_length=3, max_length=160)
+    budget: float = Field(default=2500.0, ge=0.0)
+
+
+class WorkflowDecisionRequest(BaseModel):
+    decision: Literal["approve", "reject"]
+    edited_subject: Optional[str] = None
+    edited_message: Optional[str] = None
+
+
+class WorkflowOutcomeRequest(BaseModel):
+    outcome: Literal["retained", "churned"]
+
+
+class SampleDatasetRequest(BaseModel):
+    industry: Literal["Telecom", "SaaS", "E-commerce", "Banking", "EdTech"] = "SaaS"

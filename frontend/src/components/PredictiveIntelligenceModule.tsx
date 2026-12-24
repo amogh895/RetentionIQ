@@ -1,6 +1,9 @@
+'use client';
+
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Loader2, Sparkles, UserCheck } from 'lucide-react';
-import { api } from '../api';
+import { AlertTriangle, Bot, CheckCircle2, Loader2, Sparkles, UserCheck } from 'lucide-react';
+import { api } from '@/lib/api';
+import type { CustomerRecord, PredictionResponse } from '@/lib/types';
 
 export const DEFAULT_CUSTOMER = {
   customerID: 'SIM-7590',
@@ -26,30 +29,18 @@ export const DEFAULT_CUSTOMER = {
 };
 
 const PRESETS = [
-  {
-    label: 'High-Risk Monthly Fiber',
-    data: { ...DEFAULT_CUSTOMER },
-  },
+  { label: 'High-Risk Monthly Fiber', data: { ...DEFAULT_CUSTOMER } },
   {
     label: 'Medium-Risk DSL Plan',
     data: {
+      ...DEFAULT_CUSTOMER,
       customerID: 'SIM-4102',
       gender: 'Male',
-      SeniorCitizen: 0,
       Partner: 'Yes',
-      Dependents: 'No',
       tenure: 18,
-      PhoneService: 'Yes',
-      MultipleLines: 'No',
       InternetService: 'DSL',
       OnlineSecurity: 'Yes',
-      OnlineBackup: 'No',
-      DeviceProtection: 'No',
-      TechSupport: 'No',
       StreamingTV: 'No',
-      StreamingMovies: 'No',
-      Contract: 'Month-to-month',
-      PaperlessBilling: 'Yes',
       PaymentMethod: 'Mailed check',
       MonthlyCharges: 54.0,
       TotalCharges: 972.0,
@@ -58,13 +49,11 @@ const PRESETS = [
   {
     label: 'Loyal 2-Year Bundle',
     data: {
+      ...DEFAULT_CUSTOMER,
       customerID: 'SIM-9088',
-      gender: 'Female',
-      SeniorCitizen: 0,
       Partner: 'Yes',
       Dependents: 'Yes',
       tenure: 62,
-      PhoneService: 'Yes',
       MultipleLines: 'Yes',
       InternetService: 'DSL',
       OnlineSecurity: 'Yes',
@@ -89,13 +78,20 @@ const INTERNET_ADDONS = [
   { key: 'TechSupport', label: 'Tech Support' },
   { key: 'StreamingTV', label: 'Streaming TV' },
   { key: 'StreamingMovies', label: 'Streaming Movies' },
-];
+] as const;
 
-export default function PredictTab({ activeModel, seededCustomer }) {
-  const [form, setForm] = useState(DEFAULT_CUSTOMER);
+interface Props {
+  activeModel: string;
+  seededCustomer: CustomerRecord | null;
+  onTriggerAgent?: (customerId: string) => Promise<void>;
+}
+
+export default function PredictiveIntelligenceModule({ activeModel, seededCustomer, onTriggerAgent }: Props) {
+  const [form, setForm] = useState<Record<string, string | number>>(DEFAULT_CUSTOMER);
   const [autoTotal, setAutoTotal] = useState(true);
-  const [result, setResult] = useState(null);
+  const [result, setResult] = useState<PredictionResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [agentBusy, setAgentBusy] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -111,15 +107,17 @@ export default function PredictTab({ activeModel, seededCustomer }) {
       setLoading(true);
       setError('');
       try {
+        const tenure = Number(form.tenure);
+        const monthly = Number(form.MonthlyCharges);
         const payload = {
           ...form,
-          TotalCharges: autoTotal ? Number((form.tenure * form.MonthlyCharges).toFixed(2)) : Number(form.TotalCharges),
+          TotalCharges: autoTotal ? Number((tenure * monthly).toFixed(2)) : Number(form.TotalCharges),
           model_name: activeModel,
         };
         const res = await api.predict(payload);
         if (!cancelled) setResult(res);
       } catch (err) {
-        if (!cancelled) setError(err.message);
+        if (!cancelled) setError(err instanceof Error ? err.message : 'Prediction failed');
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -131,7 +129,7 @@ export default function PredictTab({ activeModel, seededCustomer }) {
     };
   }, [form, activeModel, autoTotal]);
 
-  const updateField = (key, value) => {
+  const updateField = (key: string, value: string | number) => {
     setForm((prev) => {
       const next = { ...prev, [key]: value };
       if (key === 'PhoneService') {
@@ -165,7 +163,7 @@ export default function PredictTab({ activeModel, seededCustomer }) {
     high: 'bg-rose-500',
   };
 
-  const strengthLabel = (val) => {
+  const strengthLabel = (val: number) => {
     const a = Math.abs(val);
     if (a >= 0.45) return 'Strong impact';
     if (a >= 0.15) return 'Moderate impact';
@@ -176,9 +174,9 @@ export default function PredictTab({ activeModel, seededCustomer }) {
     <div className="space-y-6">
       <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h2 className="text-lg font-bold text-slate-900">Check Any Customer&apos;s Cancellation Risk</h2>
+          <h2 className="text-lg font-bold text-slate-900">Predictive Risk &amp; Explainable AI Inspector</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Adjust a customer&apos;s plan details below to see how likely they are to leave, why, and what offer to send.
+            Test any customer profile to see their leave probability, plain-English risk drivers, and recommended save offers.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -198,11 +196,10 @@ export default function PredictTab({ activeModel, seededCustomer }) {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Customer Profile Controls */}
         <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-            <h3 className="text-sm font-bold text-slate-800">Customer Details ({form.customerID})</h3>
-            <span className="text-[11px] text-slate-500">Engine: {activeModel}</span>
+            <h3 className="text-sm font-bold text-slate-800">Customer Details ({String(form.customerID)})</h3>
+            <span className="text-[11px] text-slate-500">Champion Engine: {activeModel}</span>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -215,7 +212,7 @@ export default function PredictTab({ activeModel, seededCustomer }) {
                 type="range"
                 min={0}
                 max={72}
-                value={form.tenure}
+                value={Number(form.tenure)}
                 onChange={(e) => updateField('tenure', Number(e.target.value))}
                 className="w-full mt-2 accent-indigo-600"
               />
@@ -224,14 +221,14 @@ export default function PredictTab({ activeModel, seededCustomer }) {
             <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
               <div className="flex justify-between text-xs font-semibold text-slate-700">
                 <span>Monthly Bill</span>
-                <span className="font-mono text-indigo-700">${form.MonthlyCharges.toFixed(2)}</span>
+                <span className="font-mono text-indigo-700">${Number(form.MonthlyCharges).toFixed(2)}</span>
               </div>
               <input
                 type="range"
                 min={18}
                 max={120}
                 step={0.5}
-                value={form.MonthlyCharges}
+                value={Number(form.MonthlyCharges)}
                 onChange={(e) => updateField('MonthlyCharges', Number(e.target.value))}
                 className="w-full mt-2 accent-indigo-600"
               />
@@ -242,7 +239,7 @@ export default function PredictTab({ activeModel, seededCustomer }) {
             <div>
               <label className="font-semibold text-slate-700 block mb-1">Contract Length</label>
               <select
-                value={form.Contract}
+                value={String(form.Contract)}
                 onChange={(e) => updateField('Contract', e.target.value)}
                 className="w-full rounded-lg border border-slate-300 bg-white p-2 text-slate-800 font-medium"
               >
@@ -255,7 +252,7 @@ export default function PredictTab({ activeModel, seededCustomer }) {
             <div>
               <label className="font-semibold text-slate-700 block mb-1">Payment Method</label>
               <select
-                value={form.PaymentMethod}
+                value={String(form.PaymentMethod)}
                 onChange={(e) => updateField('PaymentMethod', e.target.value)}
                 className="w-full rounded-lg border border-slate-300 bg-white p-2 text-slate-800 font-medium"
               >
@@ -269,7 +266,7 @@ export default function PredictTab({ activeModel, seededCustomer }) {
             <div>
               <label className="font-semibold text-slate-700 block mb-1">Internet Type</label>
               <select
-                value={form.InternetService}
+                value={String(form.InternetService)}
                 onChange={(e) => updateField('InternetService', e.target.value)}
                 className="w-full rounded-lg border border-slate-300 bg-white p-2 text-slate-800 font-medium"
               >
@@ -282,7 +279,7 @@ export default function PredictTab({ activeModel, seededCustomer }) {
             <div>
               <label className="font-semibold text-slate-700 block mb-1">Paperless Billing</label>
               <select
-                value={form.PaperlessBilling}
+                value={String(form.PaperlessBilling)}
                 onChange={(e) => updateField('PaperlessBilling', e.target.value)}
                 className="w-full rounded-lg border border-slate-300 bg-white p-2 text-slate-800 font-medium"
               >
@@ -324,53 +321,6 @@ export default function PredictTab({ activeModel, seededCustomer }) {
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs pt-2 border-t border-slate-100">
-            <div>
-              <label className="font-semibold text-slate-600 block mb-1">Age 65+</label>
-              <select
-                value={form.SeniorCitizen}
-                onChange={(e) => updateField('SeniorCitizen', Number(e.target.value))}
-                className="w-full rounded-lg border border-slate-300 p-1.5"
-              >
-                <option value={0}>No</option>
-                <option value={1}>Yes</option>
-              </select>
-            </div>
-            <div>
-              <label className="font-semibold text-slate-600 block mb-1">Partner</label>
-              <select
-                value={form.Partner}
-                onChange={(e) => updateField('Partner', e.target.value)}
-                className="w-full rounded-lg border border-slate-300 p-1.5"
-              >
-                <option value="Yes">Yes</option>
-                <option value="No">No</option>
-              </select>
-            </div>
-            <div>
-              <label className="font-semibold text-slate-600 block mb-1">Dependents</label>
-              <select
-                value={form.Dependents}
-                onChange={(e) => updateField('Dependents', e.target.value)}
-                className="w-full rounded-lg border border-slate-300 p-1.5"
-              >
-                <option value="Yes">Yes</option>
-                <option value="No">No</option>
-              </select>
-            </div>
-            <div>
-              <label className="font-semibold text-slate-600 block mb-1">Phone Service</label>
-              <select
-                value={form.PhoneService}
-                onChange={(e) => updateField('PhoneService', e.target.value)}
-                className="w-full rounded-lg border border-slate-300 p-1.5"
-              >
-                <option value="Yes">Yes</option>
-                <option value="No">No</option>
-              </select>
-            </div>
-          </div>
-
           <div className="flex items-center justify-between text-xs pt-2 border-t border-slate-100">
             <label className="flex items-center gap-2 text-slate-600">
               <input
@@ -379,14 +329,14 @@ export default function PredictTab({ activeModel, seededCustomer }) {
                 onChange={(e) => setAutoTotal(e.target.checked)}
                 className="accent-indigo-600"
               />
-              Auto-calculate Total Paid So Far (months &times; monthly bill)
+              Auto-calculate Total Paid So Far
             </label>
             {!autoTotal && (
               <input
                 type="number"
                 min={0}
                 step={10}
-                value={form.TotalCharges}
+                value={Number(form.TotalCharges)}
                 onChange={(e) => updateField('TotalCharges', Number(e.target.value))}
                 className="w-28 rounded-lg border border-slate-300 px-2 py-1 font-mono text-right"
               />
@@ -394,13 +344,9 @@ export default function PredictTab({ activeModel, seededCustomer }) {
           </div>
         </div>
 
-        {/* Live Output */}
+        {/* Result Column */}
         <div className="lg:col-span-6 space-y-5">
-          {error && (
-            <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs">
-              {error}
-            </div>
-          )}
+          {error && <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs">{error}</div>}
 
           <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
             <div className="flex items-center justify-between">
@@ -445,6 +391,24 @@ export default function PredictTab({ activeModel, seededCustomer }) {
                   </div>
                   <p className="text-xs mt-1">{result.recommended_action}</p>
                 </div>
+
+                {onTriggerAgent && seededCustomer && (
+                  <button
+                    disabled={agentBusy}
+                    onClick={async () => {
+                      setAgentBusy(true);
+                      try {
+                        await onTriggerAgent(seededCustomer.customerID);
+                      } finally {
+                        setAgentBusy(false);
+                      }
+                    }}
+                    className="mt-4 w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer"
+                  >
+                    {agentBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Bot className="w-4 h-4" />}
+                    Draft Retention Plan &amp; Email via AI Agents
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -460,7 +424,6 @@ export default function PredictTab({ activeModel, seededCustomer }) {
                   Red bars push risk up &bull; Green bars help keep the customer loyal
                 </p>
               </div>
-
               <div className="space-y-2.5 mt-4">
                 {result.shap_drivers.slice(0, 7).map((d) => {
                   const widthPct = Math.min(100, (Math.abs(d.shap_value) / maxAbsDriver) * 100);
@@ -471,12 +434,10 @@ export default function PredictTab({ activeModel, seededCustomer }) {
                         <span className="font-medium text-slate-700">
                           {d.label}: <span className="font-semibold text-slate-900">{d.value}</span>
                         </span>
-                        <span
-                          className={`text-[11px] font-semibold ${
-                            isRisk ? 'text-rose-600' : 'text-emerald-600'
-                          }`}
-                        >
-                          {isRisk ? `Raises risk (${strengthLabel(d.shap_value)})` : `Keeps loyal (${strengthLabel(d.shap_value)})`}
+                        <span className={`text-[11px] font-semibold ${isRisk ? 'text-rose-600' : 'text-emerald-600'}`}>
+                          {isRisk
+                            ? `Raises risk (${strengthLabel(d.shap_value)})`
+                            : `Keeps loyal (${strengthLabel(d.shap_value)})`}
                         </span>
                       </div>
                       <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">

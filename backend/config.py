@@ -7,8 +7,9 @@ RAW_DATA_PATH = DATA_DIR / "Telco-Customer-Churn-Raw.csv"
 METRICS_JSON_PATH = BASE_DIR / "02_ANALYSIS" / "supporting_analysis" / "pipeline_metrics.json"
 EVIDENCE_DIR = BASE_DIR / "04_EVIDENCE"
 ARTIFACTS_DIR = Path(__file__).resolve().parent / "artifacts"
-BUNDLE_PATH = ARTIFACTS_DIR / "retentioniq_bundle_v2.joblib"
-FRONTEND_DIST_DIR = BASE_DIR / "frontend" / "dist"
+BUNDLE_PATH = ARTIFACTS_DIR / "retentioniq_bundle_v3.joblib"
+FRONTEND_DIST_DIR = BASE_DIR / "frontend" / "out"
+LEGACY_FRONTEND_DIST_DIR = BASE_DIR / "frontend" / "dist"
 
 NUM_FEATURES = [
     "tenure",

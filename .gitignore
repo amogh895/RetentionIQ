@@ -38,5 +38,8 @@ Thumbs.db
 # Full-Stack Runtime & Build Artifacts
 frontend/node_modules/
 frontend/dist/
+frontend/out/
+frontend/.next/
 backend/artifacts/
+mlruns/
 

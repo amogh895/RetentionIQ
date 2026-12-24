@@ -150,3 +150,76 @@ class PyTorchChurnClassifier(ClassifierMixin, BaseEstimator):
         avg_grads = grads.mean(dim=0, keepdim=True)
         attributions = ((x - base) * avg_grads).squeeze(0).detach().numpy()
         return np.asarray(attributions, dtype=float), base_logit
+
+
+class TabularAutoencoder(nn.Module):
+    """Symmetric neural autoencoder for unsupervised behavioral anomaly detection."""
+
+    def __init__(self, input_dim: int, latent_dim: int = 8) -> None:
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Linear(input_dim, 24),
+            nn.SiLU(),
+            nn.Linear(24, latent_dim),
+        )
+        self.decoder = nn.Sequential(
+            nn.Linear(latent_dim, 24),
+            nn.SiLU(),
+            nn.Linear(24, input_dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.decoder(self.encoder(x))
+
+
+class PyTorchAutoencoderDetector:
+    """Computes normalized reconstruction error anomaly scores using PyTorch."""
+
+    def __init__(self, latent_dim: int = 8, epochs: int = 18, batch_size: int = 512, random_state: int = 42) -> None:
+        self.latent_dim = latent_dim
+        self.epochs = epochs
+        self.batch_size = batch_size
+        self.random_state = random_state
+        self.net_: TabularAutoencoder | None = None
+        self.threshold_95_: float = 1.0
+
+    def fit(self, X: np.ndarray) -> "PyTorchAutoencoderDetector":
+        torch.manual_seed(self.random_state)
+        X_arr = np.asarray(X, dtype=np.float32)
+        X_t = torch.from_numpy(X_arr)
+        self.net_ = TabularAutoencoder(input_dim=X_arr.shape[1], latent_dim=self.latent_dim)
+
+        optimizer = torch.optim.AdamW(self.net_.parameters(), lr=5e-3, weight_decay=1e-4)
+        criterion = nn.MSELoss()
+        n = len(X_t)
+
+        self.net_.train()
+        for _ in range(self.epochs):
+            perm = torch.randperm(n)
+            for start in range(0, n, self.batch_size):
+                idx = perm[start : start + self.batch_size]
+                optimizer.zero_grad()
+                recon = self.net_(X_t[idx])
+                loss = criterion(recon, X_t[idx])
+                loss.backward()
+                optimizer.step()
+
+        self.net_.eval()
+        errors = self.reconstruction_errors(X_arr)
+        self.threshold_95_ = float(np.percentile(errors, 95)) or 1.0
+        return self
+
+    def reconstruction_errors(self, X: np.ndarray) -> np.ndarray:
+        assert self.net_ is not None
+        self.net_.eval()
+        X_t = torch.tensor(np.asarray(X, dtype=np.float32), dtype=torch.float32)
+        with torch.no_grad():
+            recon = self.net_(X_t)
+            mse = ((X_t - recon) ** 2).mean(dim=1).numpy()
+        return np.asarray(mse, dtype=float)
+
+    def anomaly_flags(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        errors = self.reconstruction_errors(X)
+        norm_scores = np.clip(errors / self.threshold_95_, 0.0, 3.0)
+        flags = (errors > self.threshold_95_).astype(int)
+        return norm_scores, flags

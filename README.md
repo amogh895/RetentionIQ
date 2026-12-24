@@ -164,22 +164,26 @@ AMOGH_DIXIT_DATA_SCIENCE_ANALYTICS/
 
 ---
 
-## Live Full-Stack Web Application (FastAPI + React)
+## Live Full-Stack Enterprise AI Platform (FastAPI + Next.js + LangGraph)
 
-RetentionIQ now includes a live, production-ready full-stack web application combining a FastAPI ML inference & SHAP backend (`backend/`) with a React + Vite + Tailwind CSS decision workbench (`frontend/`).
+RetentionIQ is a unified multi-industry Customer Retention & Intelligence Platform combining Supervised Machine Learning, Unsupervised Learning, PyTorch Deep Learning, Explainable AI, Survival & CLV Analytics, and LangGraph Agentic Workflow Automation behind a clean business-facing Next.js interface (`frontend/`) powered by FastAPI (`backend/`).
 
-### Capabilities
-- **Business Overview & Dynamic CSV Analytics (`GET /api/overview`, `POST /api/dataset/upload`)**: Jargon-free business KPIs, interactive category breakdowns, cumulative capture curves, and automatic evaluation across 5 models—including a **PyTorch Residual Neural Network (`TabularResNet`)**, XGBoost, LightGBM, Random Forest, and Logistic Regression—automatically activating the single top-performing engine.
-- **Check a Customer (`POST /api/predict`)**: Real-time cancellation risk prediction using the auto-selected winning model, plain-English risk drivers (Integrated Gradients for PyTorch / SHAP for trees), revenue-at-risk estimates, and suggested retention actions.
-- **Outreach Budget Planner (`POST /api/simulate-threshold`)**: Interactive retention call budget and savings planner evaluated live across the active customer cohort.
-- **Customer Call List & Bulk CSV Scoring (`GET /api/customers`, `POST /api/batch-predict`)**: Searchable/filterable priority call list and bulk CSV scoring with downloadable results.
+### Core Platform Capabilities (8 Business Modules)
+- **1. Business Overview (`GET /api/overview`)**: Organization-wide churn & revenue-at-risk KPIs, plain-language business takeaways, Apache ECharts capture curves, and automatic evaluation across 5 engines (**PyTorch Deep Learning `TabularResNet`**, XGBoost, LightGBM, Random Forest, and Logistic Regression) — automatically selecting the validated champion model.
+- **2. Customer Intelligence (`GET /api/customers`)**: Interactive **TanStack Table** directory with search, risk/segment/anomaly filters, CLV & revenue-at-risk tracking, and one-click LangGraph workflow generation.
+- **3. Retention Analytics**: Unsupervised **K-Means behavioral segmentation**, **PyTorch Autoencoder + Isolation Forest** anomaly detection, PCA cluster & anomaly scatter map, and **Kaplan-Meier Survival Curves** by contract length.
+- **4. Predictive Intelligence (`POST /api/predict`)**: Real-time customer churn risk scoring with explainable risk drivers (Integrated Gradients for PyTorch / SHAP for trees) and suggested retention actions.
+- **5. Revenue & CLV Intelligence (`POST /api/simulate-threshold`)**: 24-month CLV & revenue-at-risk breakdown, uplift actionability tiers, and an interactive Outreach Budget & Savings Planner.
+- **6. Retention Campaigns (`GET/POST /api/campaigns`)**: Segment-targeted campaign planner with projected savings and ROI tracking persisted via SQLAlchemy.
+- **7. AI Automation (`GET /api/workflows`, `POST /api/workflows/...`)**: **LangGraph** multi-agent pipeline (Supervisor, Risk Analysis, Retention Strategy, Communication, Workflow Prep) with **Human-in-the-Loop** manager approval, editable email drafts, n8n webhook payload generation, and closed-loop outcome tracking.
+- **8. Data Sources (`POST /api/dataset/upload`, `POST /api/dataset/sample`, `POST /api/batch-predict`)**: Multi-industry adapters (**Telecom, SaaS, E-commerce, Banking, EdTech**), automated CSV validation/deduplication/imputation reports, bulk CSV scoring, and database ingestion audit logs.
 
 ### Run Locally (Single-Server Production Mode)
 ```bash
 # 1. Install backend dependencies (if not already installed)
 pip install -r backend/requirements.txt
 
-# 2. Build the React frontend
+# 2. Build the Next.js frontend static export
 cd frontend
 npm install
 npm run build
@@ -189,12 +193,17 @@ cd ..
 python run_app.py
 ```
 
+### Run With Docker Compose (PostgreSQL + FastAPI + n8n)
+```bash
+docker compose up --build
+```
+
 ### Run in Development Mode (Hot Module Reload)
 ```bash
-# Terminal 1: FastAPI ML Backend
+# Terminal 1: FastAPI Enterprise Backend
 uvicorn backend.main:app --reload --port 8000
 
-# Terminal 2: Vite React Dev Server (proxies /api and /evidence to :8000)
+# Terminal 2: Next.js Dev Server (connects to FastAPI on :8000)
 cd frontend && npm run dev
 ```
 

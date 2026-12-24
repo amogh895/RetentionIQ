@@ -30,6 +30,8 @@ from sklearn.model_selection import StratifiedKFold, cross_validate, train_test_
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from xgboost import XGBClassifier
 
+from backend.adapters import SUPPORTED_INDUSTRIES, adapt_industry_dataframe, generate_industry_sample_csv
+from backend.analytics_engine import compute_unsupervised_and_clv
 from backend.config import (
     ARTIFACTS_DIR,
     BUNDLE_PATH,
@@ -287,9 +289,12 @@ class RetentionIQEngine:
             self.bundle = joblib.load(BUNDLE_PATH)
         else:
             df = pd.read_csv(CLEAN_DATA_PATH)
+            df_adapted, quality = adapt_industry_dataframe(df, industry="Telecom")
             self.bundle = self._train_bundle_from_df(
-                df,
+                df_adapted,
                 dataset_name="IBM Telco Customer Churn (Default)",
+                industry="Telecom",
+                quality_report=quality,
                 is_custom=False,
                 use_cached_cv=True,
             )
@@ -319,6 +324,8 @@ class RetentionIQEngine:
         self,
         df_raw: pd.DataFrame,
         dataset_name: str,
+        industry: str = "Telecom",
+        quality_report: Optional[Dict[str, Any]] = None,
         is_custom: bool = False,
         use_cached_cv: bool = False,
     ) -> Dict[str, Any]:
@@ -472,6 +479,12 @@ class RetentionIQEngine:
             holdout_df[f"prob_{name}"] = proba
 
         holdout_df["pred_proba"] = holdout_df[f"prob_{best_model}"]
+        holdout_df, analytics_payload = compute_unsupervised_and_clv(
+            holdout_df,
+            X_test_trans,
+            holdout_df["pred_proba"].to_numpy(dtype=float),
+            is_custom=is_custom,
+        )
         holdout_df = holdout_df.sort_values("pred_proba", ascending=False).reset_index(drop=True)
         n_deciles = min(10, len(holdout_df))
         holdout_df["decile"] = pd.qcut(
@@ -487,6 +500,17 @@ class RetentionIQEngine:
 
         return {
             "dataset_name": dataset_name,
+            "industry": industry,
+            "data_quality": quality_report
+            or {
+                "industry": industry,
+                "initial_rows": int(len(df_raw)),
+                "clean_rows": int(len(df)),
+                "duplicates_removed": 0,
+                "missing_imputed": 0,
+                "mapped_columns": [],
+                "has_churn_labels": True,
+            },
             "is_custom_dataset": is_custom,
             "has_ground_truth": True,
             "best_model": best_model,
@@ -497,6 +521,7 @@ class RetentionIQEngine:
             "test_evaluations": test_eval,
             "statistical_tests": stat_tests,
             "decile_lift_summary": decile_summary,
+            "analytics": analytics_payload,
             "holdout_df": holdout_df,
             "total_dataset_rows": int(len(df)),
             "train_rows": int(len(X_train)),
@@ -506,13 +531,16 @@ class RetentionIQEngine:
             "total_churners": int(y.sum()),
         }
 
-    def load_custom_csv(self, df_raw: pd.DataFrame, filename: str) -> Dict[str, Any]:
-        """Reconfigure the entire analytics engine around a newly uploaded CSV file."""
-        has_target = ("Churn" in df_raw.columns) or ("churn_label" in df_raw.columns)
+    def load_custom_csv(self, df_raw: pd.DataFrame, filename: str, industry: str = "Telecom") -> Dict[str, Any]:
+        """Adapt industry columns, clean records, and re-run supervised + unsupervised + CLV intelligence."""
+        df_adapted, quality = adapt_industry_dataframe(df_raw, industry=industry)
+        has_target = ("Churn" in df_adapted.columns) or ("churn_label" in df_adapted.columns)
         if has_target:
             new_bundle = self._train_bundle_from_df(
-                df_raw,
+                df_adapted,
                 dataset_name=filename,
+                industry=industry,
+                quality_report=quality,
                 is_custom=True,
                 use_cached_cv=False,
             )
@@ -520,10 +548,7 @@ class RetentionIQEngine:
             self.feature_groups = _build_feature_group_map(self.bundle["preprocessor"])
             self._init_explainers()
         else:
-            missing = [c for c in REQUIRED_INPUT_COLS if c not in df_raw.columns]
-            if missing:
-                raise ValueError(f"CSV is missing required customer columns: {', '.join(missing)}")
-            df = engineer_features(df_raw)
+            df = engineer_features(df_adapted)
             X_trans = self.bundle["preprocessor"].transform(df[FEATURES])
             scored_df = df.copy().reset_index(drop=True)
             for name, clf in self.bundle["models"].items():
@@ -531,6 +556,12 @@ class RetentionIQEngine:
             best_model = self._resolve_model_name(None)
             scored_df["pred_proba"] = scored_df[f"prob_{best_model}"]
             scored_df["churn_label"] = (scored_df["pred_proba"] >= 0.5).astype(int)
+            scored_df, analytics_payload = compute_unsupervised_and_clv(
+                scored_df,
+                X_trans,
+                scored_df["pred_proba"].to_numpy(dtype=float),
+                is_custom=True,
+            )
             scored_df = scored_df.sort_values("pred_proba", ascending=False).reset_index(drop=True)
             n_deciles = min(10, len(scored_df))
             scored_df["decile"] = pd.qcut(
@@ -539,9 +570,12 @@ class RetentionIQEngine:
 
             self.bundle = {
                 **self.bundle,
-                "dataset_name": f"{filename} (Scored Customer List)",
+                "dataset_name": f"{filename} (Scored {industry} Cohort)",
+                "industry": industry,
+                "data_quality": quality,
                 "is_custom_dataset": True,
                 "has_ground_truth": False,
+                "analytics": analytics_payload,
                 "holdout_df": scored_df,
                 "total_dataset_rows": int(len(scored_df)),
                 "test_rows": int(len(scored_df)),
@@ -556,15 +590,25 @@ class RetentionIQEngine:
 
         return self.get_overview()
 
+    def load_industry_sample(self, industry: str = "SaaS") -> Dict[str, Any]:
+        """Generate and ingest a realistic demo dataset for a chosen industry."""
+        if industry == "Telecom":
+            return self.reset_default_dataset()
+        df_demo = generate_industry_sample_csv(industry=industry, n_rows=450, seed=42)
+        return self.load_custom_csv(df_demo, filename=f"{industry}_Sample_Cohort.csv", industry=industry)
+
     def reset_default_dataset(self) -> Dict[str, Any]:
         """Restore the default IBM Telco dataset and cached/trained models."""
         if BUNDLE_PATH.exists():
             self.bundle = joblib.load(BUNDLE_PATH)
         else:
             df = pd.read_csv(CLEAN_DATA_PATH)
+            df_adapted, quality = adapt_industry_dataframe(df, industry="Telecom")
             self.bundle = self._train_bundle_from_df(
-                df,
+                df_adapted,
                 dataset_name="IBM Telco Customer Churn (Default)",
+                industry="Telecom",
+                quality_report=quality,
                 is_custom=False,
                 use_cached_cv=True,
             )
@@ -685,6 +729,10 @@ class RetentionIQEngine:
         return {
             "project_name": "RetentionIQ",
             "dataset": self.bundle.get("dataset_name", "IBM Telco Customer Churn (Default)"),
+            "industry": self.bundle.get("industry", "Telecom"),
+            "supported_industries": SUPPORTED_INDUSTRIES,
+            "data_quality": self.bundle.get("data_quality", {}),
+            "analytics": self.bundle.get("analytics", {}),
             "is_custom_dataset": bool(self.bundle.get("is_custom_dataset", False)),
             "has_ground_truth": has_gt,
             "sample_size_total": self.bundle["total_dataset_rows"],
@@ -899,6 +947,28 @@ class RetentionIQEngine:
             curve=curve,
         )
 
+    def get_customer_record(self, customer_id: str) -> Optional[Dict[str, Any]]:
+        df: pd.DataFrame = self.bundle["holdout_df"]
+        matches = df[df["customerID"].astype(str) == str(customer_id)]
+        if matches.empty:
+            return None
+        r = matches.iloc[0]
+        resolved = self._resolve_model_name(None)
+        return {
+            "customerID": str(r["customerID"]),
+            "churn_probability": float(r[f"prob_{resolved}"]),
+            "estimated_clv": float(r.get("estimated_clv", 650.0)),
+            "revenue_at_risk": float(r.get("revenue_at_risk", 300.0)),
+            "segment_name": str(r.get("segment_name", "At-Risk Account")),
+            "is_anomaly": int(r.get("is_anomaly", 0)),
+            "Contract": str(r["Contract"]),
+            "tenure": int(r["tenure"]),
+            "MonthlyCharges": float(r["MonthlyCharges"]),
+            "PaymentMethod": str(r["PaymentMethod"]),
+            "security_services_count": int(r["security_services_count"]),
+            "raw_row": r,
+        }
+
     def get_customers(
         self,
         model_name: Optional[str] = None,
@@ -906,6 +976,8 @@ class RetentionIQEngine:
         risk_tier: Optional[str] = None,
         contract: Optional[str] = None,
         decile: Optional[str] = None,
+        segment: Optional[str] = None,
+        anomaly_only: bool = False,
         page: int = 1,
         page_size: int = 20,
     ) -> Dict[str, Any]:
@@ -938,6 +1010,10 @@ class RetentionIQEngine:
             df = df[df["Contract"] == contract]
         if decile and decile != "all":
             df = df[df["active_decile"] == decile]
+        if segment and segment != "all" and "segment_name" in df.columns:
+            df = df[df["segment_name"] == segment]
+        if anomaly_only and "is_anomaly" in df.columns:
+            df = df[df["is_anomaly"] == 1]
 
         total = len(df)
         start = max(0, (page - 1) * page_size)
@@ -953,6 +1029,12 @@ class RetentionIQEngine:
                     "actual_churn": int(r["churn_label"]),
                     "decile": r["active_decile"],
                     "risk_level": r["risk_level"],
+                    "segment_name": str(r.get("segment_name", "Core Value Subscribers")),
+                    "estimated_clv": round(float(r.get("estimated_clv", 650.0)), 2),
+                    "revenue_at_risk": round(float(r.get("revenue_at_risk", 0.0)), 2),
+                    "uplift_tier": str(r.get("uplift_tier", "High-Priority Persuadable")),
+                    "is_anomaly": int(r.get("is_anomaly", 0)),
+                    "anomaly_score": round(float(r.get("anomaly_score", 0.0)), 3),
                     "gender": str(r["gender"]),
                     "SeniorCitizen": int(r["SeniorCitizen"]),
                     "Partner": str(r["Partner"]),
