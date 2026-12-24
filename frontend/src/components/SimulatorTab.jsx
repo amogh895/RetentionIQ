@@ -39,7 +39,6 @@ export default function SimulatorTab({ activeModel }) {
   const optimal = sim?.optimal;
   const naive = sim?.naive_default;
 
-  // Build SVG path for Net Savings Curve
   const renderFrontierChart = () => {
     if (!sim?.curve?.length) return null;
     const width = 680;
@@ -69,18 +68,12 @@ export default function SimulatorTab({ activeModel }) {
     return (
       <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-auto">
         <line x1={padL} y1={yPos(0)} x2={width - padR} y2={yPos(0)} stroke="#CBD5E1" strokeDasharray="4 4" />
-        {/* Optimal line */}
         <line x1={optX} y1={padT} x2={optX} y2={height - padB} stroke="#059669" strokeDasharray="5 3" strokeWidth="1.5" />
-        {/* Naive 0.50 line */}
         <line x1={naiveX} y1={padT} x2={naiveX} y2={height - padB} stroke="#DC2626" strokeDasharray="3 3" strokeWidth="1.5" />
 
-        {/* Savings Curve */}
         <path d={pathD} fill="none" stroke="#4F46E5" strokeWidth="2.8" strokeLinejoin="round" />
-
-        {/* Selected Point */}
         <circle cx={selX} cy={selY} r="6" fill="#4F46E5" stroke="#FFFFFF" strokeWidth="2" />
 
-        {/* Axis labels */}
         <text x={padL} y={padT + 10} fontSize="10" fill="#64748B">
           ${Math.round(maxY / 1000)}k
         </text>
@@ -88,13 +81,13 @@ export default function SimulatorTab({ activeModel }) {
           ${Math.round(minY / 1000)}k
         </text>
         <text x={optX + 4} y={16} fontSize="10" fontWeight="bold" fill="#059669">
-          Optimal τ*={optimal.threshold.toFixed(2)}
+          Best Cutoff ({Math.round(optimal.threshold * 100)}%)
         </text>
         <text x={naiveX + 4} y={16} fontSize="10" fontWeight="bold" fill="#DC2626">
-          Naive 0.50
+          Standard 50% Cutoff
         </text>
         <text x={width / 2} y={height - 6} fontSize="11" textAnchor="middle" fill="#475569">
-          Decision Threshold (τ) — Active Holdout Test Set ({activeModel})
+          Risk Cutoff to Trigger a Retention Call (Lower = Call More Customers)
         </text>
       </svg>
     );
@@ -104,9 +97,9 @@ export default function SimulatorTab({ activeModel }) {
     <div className="space-y-6">
       <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h2 className="text-lg font-bold text-slate-900">Decision-Theoretic Policy &amp; Unit Economics Simulator</h2>
+          <h2 className="text-lg font-bold text-slate-900">Outreach Budget &amp; Savings Planner</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Live optimization over the 1,409 holdout subscriber predictions via <code className="text-indigo-600 font-semibold">POST /api/simulate-threshold</code>.
+            Find the sweet spot between calling too many happy customers and missing people who are about to cancel.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -114,14 +107,14 @@ export default function SimulatorTab({ activeModel }) {
             onClick={() => setParams((p) => ({ ...p, threshold: 0.5 }))}
             className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 cursor-pointer"
           >
-            Naive (τ = 0.50)
+            Standard 50% Cutoff
           </button>
           {optimal && (
             <button
               onClick={() => setParams((p) => ({ ...p, threshold: optimal.threshold }))}
               className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer"
             >
-              Apply Optimal (τ* = {optimal.threshold.toFixed(2)})
+              Use Recommended Cutoff ({Math.round(optimal.threshold * 100)}%)
             </button>
           )}
           <button
@@ -134,20 +127,19 @@ export default function SimulatorTab({ activeModel }) {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Controls */}
         <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
             <h3 className="text-sm font-bold text-slate-800 flex items-center gap-1.5">
-              <Sliders className="w-4 h-4 text-indigo-600" /> Policy Parameters
+              <Sliders className="w-4 h-4 text-indigo-600" /> Your Business Assumptions
             </h3>
             {loading && <Loader2 className="w-4 h-4 text-indigo-600 animate-spin" />}
           </div>
 
           <div className="bg-indigo-50/70 p-4 rounded-xl border border-indigo-200">
             <div className="flex justify-between items-center mb-1">
-              <span className="text-xs font-bold text-indigo-900">Decision Threshold (τ)</span>
+              <span className="text-xs font-bold text-indigo-900">Call Customers Above Risk</span>
               <span className="text-lg font-extrabold font-mono text-indigo-700">
-                {params.threshold.toFixed(2)}
+                {Math.round(params.threshold * 100)}%
               </span>
             </div>
             <input
@@ -164,7 +156,7 @@ export default function SimulatorTab({ activeModel }) {
           <div className="space-y-3 text-xs">
             <div>
               <div className="flex justify-between font-medium text-slate-700 mb-1">
-                <span>Outreach Call Cost (FP)</span>
+                <span>Cost per Retention Call</span>
                 <span className="font-mono font-bold">${params.outreach_cost}</span>
               </div>
               <input
@@ -180,7 +172,7 @@ export default function SimulatorTab({ activeModel }) {
 
             <div>
               <div className="flex justify-between font-medium text-slate-700 mb-1">
-                <span>Annualized Lost LTV (FN)</span>
+                <span>Annual Value of One Customer</span>
                 <span className="font-mono font-bold">${params.lost_ltv}</span>
               </div>
               <input
@@ -196,7 +188,7 @@ export default function SimulatorTab({ activeModel }) {
 
             <div>
               <div className="flex justify-between font-medium text-slate-700 mb-1">
-                <span>Retention Recovery Success</span>
+                <span>Offer Save Rate (% who stay)</span>
                 <span className="font-mono font-bold">{Math.round(params.recovery_rate * 100)}%</span>
               </div>
               <input
@@ -212,7 +204,7 @@ export default function SimulatorTab({ activeModel }) {
 
             <div>
               <div className="flex justify-between font-medium text-slate-700 mb-1">
-                <span>Call Center Capacity Cap</span>
+                <span>Team Call Capacity</span>
                 <span className="font-mono font-bold">
                   {Math.round(params.capacity_pct * 100)}% ({sim?.capacity_limit || 422} calls)
                 </span>
@@ -230,14 +222,13 @@ export default function SimulatorTab({ activeModel }) {
           </div>
         </div>
 
-        {/* Outputs */}
         <div className="lg:col-span-8 space-y-5">
           {selected && (
             <>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
                   <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                    Net Preserved Value
+                    Net Revenue Saved
                   </div>
                   <div className="text-2xl font-extrabold font-mono text-indigo-700 mt-1">
                     ${Math.round(selected.net_savings).toLocaleString()}
@@ -248,91 +239,89 @@ export default function SimulatorTab({ activeModel }) {
                     }`}
                   >
                     {sim.savings_delta_vs_naive >= 0 ? '+' : '-'}$
-                    {Math.abs(Math.round(sim.savings_delta_vs_naive)).toLocaleString()} vs naive 0.50
+                    {Math.abs(Math.round(sim.savings_delta_vs_naive)).toLocaleString()} vs 50% rule
                   </div>
                 </div>
 
                 <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
                   <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                    Churner Recall
+                    At-Risk Customers Caught
                   </div>
                   <div className="text-2xl font-extrabold font-mono text-purple-700 mt-1">
                     {(selected.recall * 100).toFixed(1)}%
                   </div>
                   <div className="text-xs text-slate-500 mt-2">
-                    {selected.tp} of {sim.total_churners} churners caught
+                    {selected.tp} of {sim.total_churners} leavers reached
                   </div>
                 </div>
 
                 <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
                   <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                    Outreach Calls Flagged
+                    Total Calls Scheduled
                   </div>
                   <div className="text-2xl font-extrabold font-mono text-slate-900 mt-1">
                     {selected.total_flagged}
                   </div>
                   <div className="text-xs text-slate-500 mt-2">
-                    Precision: {(selected.precision * 100).toFixed(1)}% | Overflow: {selected.overflow}
+                    Hit rate: {(selected.precision * 100).toFixed(0)}% | Extra overflow: {selected.overflow}
                   </div>
                 </div>
               </div>
 
-              {/* Frontier Chart */}
               <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
                 <div className="flex justify-between items-center mb-3">
-                  <h3 className="text-sm font-bold text-slate-900">Net Preserved Value Curve</h3>
+                  <h3 className="text-sm font-bold text-slate-900">Net Revenue Saved Across Risk Cutoffs</h3>
                   {naive && (
                     <span className="text-xs text-slate-500 font-mono">
-                      Naive (0.50): ${Math.round(naive.net_savings).toLocaleString()}
+                      Standard 50% Cutoff: ${Math.round(naive.net_savings).toLocaleString()}
                     </span>
                   )}
                 </div>
                 {renderFrontierChart()}
               </div>
 
-              {/* Cohort Breakdown Bar */}
               <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
                 <div className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">
-                  Holdout Cohort Outcome Breakdown (N = {sim.cohort_size})
+                  Customer Outreach Breakdown ({sim.cohort_size.toLocaleString()} Customers)
                 </div>
                 <div className="h-7 w-full rounded-full overflow-hidden flex bg-slate-100">
                   <div
                     className="bg-emerald-500 text-[10px] text-white font-bold flex items-center justify-center transition-all"
                     style={{ width: `${(selected.tp / sim.cohort_size) * 100}%` }}
                   >
-                    TP: {selected.tp}
+                    {selected.tp}
                   </div>
                   <div
                     className="bg-amber-400 text-[10px] text-slate-900 font-bold flex items-center justify-center transition-all"
                     style={{ width: `${(selected.fp / sim.cohort_size) * 100}%` }}
                   >
-                    FP: {selected.fp}
+                    {selected.fp}
                   </div>
                   <div
                     className="bg-rose-500 text-[10px] text-white font-bold flex items-center justify-center transition-all"
                     style={{ width: `${(selected.fn / sim.cohort_size) * 100}%` }}
                   >
-                    FN: {selected.fn}
+                    {selected.fn}
                   </div>
                   <div
                     className="bg-slate-300 text-[10px] text-slate-800 font-bold flex items-center justify-center transition-all"
                     style={{ width: `${(selected.tn / sim.cohort_size) * 100}%` }}
                   >
-                    TN: {selected.tn}
+                    {selected.tn}
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-4 mt-3 text-xs text-slate-600">
                   <span className="flex items-center gap-1.5">
-                    <span className="w-3 h-3 rounded-xs bg-emerald-500" /> True Positive (Targeted Churner)
+                    <span className="w-3 h-3 rounded-xs bg-emerald-500" /> Right Call (Would Have Left): {selected.tp}
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <span className="w-3 h-3 rounded-xs bg-amber-400" /> False Positive (Outreach Sent)
+                    <span className="w-3 h-3 rounded-xs bg-amber-400" /> Courtesy Check-in (Would Stay): {selected.fp}
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <span className="w-3 h-3 rounded-xs bg-rose-500" /> False Negative (Missed Churn)
+                    <span className="w-3 h-3 rounded-xs bg-rose-500" /> Missed Departure: {selected.fn}
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <span className="w-3 h-3 rounded-xs bg-slate-300" /> True Negative (Organic Loyalty)
+                    <span className="w-3 h-3 rounded-xs bg-slate-300" /> Loyal (No Call Needed): {selected.tn}
                   </span>
                 </div>
               </div>

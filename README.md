@@ -169,10 +169,10 @@ AMOGH_DIXIT_DATA_SCIENCE_ANALYTICS/
 RetentionIQ now includes a live, production-ready full-stack web application combining a FastAPI ML inference & SHAP backend (`backend/`) with a React + Vite + Tailwind CSS decision workbench (`frontend/`).
 
 ### Capabilities
-- **Executive Overview & Benchmarks**: Real-time model comparison metrics across Logistic Regression, Random Forest, XGBoost, and LightGBM, decile lift rankings, and pipeline diagnostic charts.
-- **Live Customer Churn Predictor & SHAP Inspector (`POST /api/predict`)**: Real-time subscriber scoring across all 4 trained models, exact per-customer TreeExplainer SHAP feature attributions, expected LTV at risk, and automated retention playbooks.
-- **Policy & Cost Frontier Simulator (`POST /api/simulate-threshold`)**: Interactive decision threshold optimization and unit economics modeling (outreach cost, lost LTV, recovery rate, call center capacity) evaluated live over 1,409 holdout predictions.
-- **Priority Queue & Batch CSV Scoring (`GET /api/customers`, `POST /api/batch-predict`)**: Searchable/filterable retention priority queue with one-click SHAP inspection and bulk CSV scoring with downloadable results.
+- **Business Overview & Dynamic CSV Analytics (`GET /api/overview`, `POST /api/dataset/upload`)**: Jargon-free business KPIs, interactive category breakdowns, cumulative capture curves, and automatic evaluation across 5 models—including a **PyTorch Residual Neural Network (`TabularResNet`)**, XGBoost, LightGBM, Random Forest, and Logistic Regression—automatically activating the single top-performing engine.
+- **Check a Customer (`POST /api/predict`)**: Real-time cancellation risk prediction using the auto-selected winning model, plain-English risk drivers (Integrated Gradients for PyTorch / SHAP for trees), revenue-at-risk estimates, and suggested retention actions.
+- **Outreach Budget Planner (`POST /api/simulate-threshold`)**: Interactive retention call budget and savings planner evaluated live across the active customer cohort.
+- **Customer Call List & Bulk CSV Scoring (`GET /api/customers`, `POST /api/batch-predict`)**: Searchable/filterable priority call list and bulk CSV scoring with downloadable results.
 
 ### Run Locally (Single-Server Production Mode)
 ```bash

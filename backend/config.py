@@ -7,7 +7,7 @@ RAW_DATA_PATH = DATA_DIR / "Telco-Customer-Churn-Raw.csv"
 METRICS_JSON_PATH = BASE_DIR / "02_ANALYSIS" / "supporting_analysis" / "pipeline_metrics.json"
 EVIDENCE_DIR = BASE_DIR / "04_EVIDENCE"
 ARTIFACTS_DIR = Path(__file__).resolve().parent / "artifacts"
-BUNDLE_PATH = ARTIFACTS_DIR / "retentioniq_bundle.joblib"
+BUNDLE_PATH = ARTIFACTS_DIR / "retentioniq_bundle_v2.joblib"
 FRONTEND_DIST_DIR = BASE_DIR / "frontend" / "dist"
 
 NUM_FEATURES = [
@@ -80,29 +80,29 @@ DEFAULT_ECONOMICS = {
 }
 
 FEATURE_LABELS = {
-    "tenure": "Account Tenure",
-    "MonthlyCharges": "Monthly Charges",
-    "TotalCharges": "Total Lifetime Spend",
-    "security_services_count": "Security Add-ons Count",
-    "streaming_services_count": "Streaming Add-ons Count",
-    "total_add_on_services": "Total Add-on Services",
-    "monthly_to_total_ratio": "Monthly / Total Spend Ratio",
+    "tenure": "Months With Company",
+    "MonthlyCharges": "Monthly Bill ($)",
+    "TotalCharges": "Total Paid So Far ($)",
+    "security_services_count": "Security Add-ons Included",
+    "streaming_services_count": "Streaming Add-ons Included",
+    "total_add_on_services": "Total Extra Services",
+    "monthly_to_total_ratio": "New Spend vs History Ratio",
     "gender": "Gender",
-    "SeniorCitizen": "Senior Citizen",
-    "Partner": "Partner",
-    "Dependents": "Dependents",
+    "SeniorCitizen": "Senior Customer (65+)",
+    "Partner": "Has Partner",
+    "Dependents": "Has Dependents",
     "PhoneService": "Phone Service",
-    "MultipleLines": "Multiple Lines",
-    "InternetService": "Internet Service",
-    "OnlineSecurity": "Online Security",
-    "OnlineBackup": "Online Backup",
-    "DeviceProtection": "Device Protection",
-    "TechSupport": "Tech Support",
+    "MultipleLines": "Multiple Phone Lines",
+    "InternetService": "Internet Type",
+    "OnlineSecurity": "Online Security Add-on",
+    "OnlineBackup": "Cloud Backup Add-on",
+    "DeviceProtection": "Device Protection Add-on",
+    "TechSupport": "Tech Support Add-on",
     "StreamingTV": "Streaming TV",
     "StreamingMovies": "Streaming Movies",
-    "Contract": "Contract Type",
+    "Contract": "Contract Length",
     "PaperlessBilling": "Paperless Billing",
     "PaymentMethod": "Payment Method",
-    "TotalCharges_is_blank": "New Account (Blank TotalCharges)",
-    "month_to_month_electronic_check": "M2M + Electronic Check Combo",
+    "TotalCharges_is_blank": "Brand-New Account",
+    "month_to_month_electronic_check": "Monthly Plan + Electronic Check",
 }

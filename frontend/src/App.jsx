@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Award,
   BarChart2,
-  BrainCircuit,
   Layers,
   ListChecks,
   Loader2,
@@ -9,6 +9,7 @@ import {
   ServerCrash,
   Sliders,
   Upload,
+  UserCheck,
 } from 'lucide-react';
 import { api } from './api';
 import OverviewTab from './components/OverviewTab';
@@ -17,15 +18,14 @@ import SimulatorTab from './components/SimulatorTab';
 import QueueBatchTab from './components/QueueBatchTab';
 
 const TABS = [
-  { id: 'overview', label: 'Overview & Benchmarks', icon: BarChart2 },
-  { id: 'predict', label: 'Live SHAP Predictor', icon: BrainCircuit },
-  { id: 'simulator', label: 'Policy Simulator', icon: Sliders },
-  { id: 'queue', label: 'Priority Queue & Batch CSV', icon: ListChecks },
+  { id: 'overview', label: 'Business Overview', icon: BarChart2 },
+  { id: 'predict', label: 'Check a Customer', icon: UserCheck },
+  { id: 'simulator', label: 'Outreach Budget Planner', icon: Sliders },
+  { id: 'queue', label: 'Customer Call List & CSV', icon: ListChecks },
 ];
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('overview');
-  const [activeModel, setActiveModel] = useState('LightGBM');
   const [overview, setOverview] = useState(null);
   const [health, setHealth] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -39,11 +39,11 @@ export default function App() {
   useEffect(() => {
     async function init() {
       try {
-        const [h, ov] = await Promise.all([api.health(), api.overview(activeModel)]);
+        const [h, ov] = await Promise.all([api.health(), api.overview()]);
         setHealth(h);
         setOverview(ov);
       } catch (err) {
-        setError(err.message || 'Unable to connect to RetentionIQ FastAPI backend.');
+        setError(err.message || 'Unable to connect to the RetentionIQ server.');
       } finally {
         setLoading(false);
       }
@@ -51,15 +51,7 @@ export default function App() {
     init();
   }, []);
 
-  const handleModelChange = async (newModel) => {
-    setActiveModel(newModel);
-    try {
-      const ov = await api.overview(newModel);
-      setOverview(ov);
-    } catch {
-      // keep current overview if transient error
-    }
-  };
+  const activeModel = overview?.best_model || health?.best_model || 'Deep Learning (PyTorch)';
 
   const handleDatasetUpload = async (e) => {
     const file = e.target.files?.[0];
@@ -67,7 +59,7 @@ export default function App() {
     setUploadingDataset(true);
     setDatasetError('');
     try {
-      const ov = await api.uploadDataset(file, activeModel);
+      const ov = await api.uploadDataset(file);
       setOverview(ov);
       setHealth((prev) =>
         prev
@@ -76,6 +68,7 @@ export default function App() {
               dataset_records: ov.sample_size_total,
               holdout_records: ov.test_samples,
               dataset_name: ov.dataset,
+              best_model: ov.best_model,
               is_custom_dataset: ov.is_custom_dataset,
               has_ground_truth: ov.has_ground_truth,
             }
@@ -83,7 +76,7 @@ export default function App() {
       );
       setDatasetVersion((v) => v + 1);
     } catch (err) {
-      setDatasetError(err.message || 'Failed to load uploaded CSV.');
+      setDatasetError(err.message || 'Could not process the uploaded CSV file.');
     } finally {
       setUploadingDataset(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -94,7 +87,7 @@ export default function App() {
     setUploadingDataset(true);
     setDatasetError('');
     try {
-      const ov = await api.resetDataset(activeModel);
+      const ov = await api.resetDataset();
       setOverview(ov);
       setHealth((prev) =>
         prev
@@ -103,6 +96,7 @@ export default function App() {
               dataset_records: ov.sample_size_total,
               holdout_records: ov.test_samples,
               dataset_name: ov.dataset,
+              best_model: ov.best_model,
               is_custom_dataset: ov.is_custom_dataset,
               has_ground_truth: ov.has_ground_truth,
             }
@@ -110,7 +104,7 @@ export default function App() {
       );
       setDatasetVersion((v) => v + 1);
     } catch (err) {
-      setDatasetError(err.message || 'Failed to reset dataset.');
+      setDatasetError(err.message || 'Could not restore the default dataset.');
     } finally {
       setUploadingDataset(false);
     }
@@ -151,30 +145,30 @@ export default function App() {
           <div>
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-bold uppercase tracking-wider bg-indigo-500/20 text-indigo-300 border border-indigo-400/30">
-                <Layers className="w-3.5 h-3.5" /> RetentionIQ Platform
+                <Layers className="w-3.5 h-3.5" /> RetentionIQ
               </span>
               {health ? (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-400/30">
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                  Backend Live &bull; {health.dataset_records.toLocaleString()} Records
+                  Live &bull; {health.dataset_records.toLocaleString()} Customers
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-300">
-                  Connecting to API...
+                  Starting AI Engine...
                 </span>
               )}
               {overview?.is_custom_dataset && (
                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/20 text-amber-200 border border-amber-400/40">
-                  Custom CSV Active
+                  Custom CSV Loaded
                 </span>
               )}
             </div>
             <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight mt-1.5">
-              Customer Churn Prediction &amp; Retention Prioritization System
+              Customer Retention &amp; Churn Prevention Assistant
             </h1>
           </div>
 
-          {/* Dataset Upload + Model Switcher */}
+          {/* Dataset Upload + Auto-Selected Top Model Badge */}
           <div className="flex flex-wrap items-center gap-2.5">
             <input
               ref={fileInputRef}
@@ -187,10 +181,10 @@ export default function App() {
               type="button"
               disabled={uploadingDataset}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer"
             >
               {uploadingDataset ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-              {uploadingDataset ? 'Recomputing Models...' : 'Upload CSV Dataset'}
+              {uploadingDataset ? 'Updating Insights...' : 'Upload Customer CSV'}
             </button>
 
             {overview?.is_custom_dataset && (
@@ -204,21 +198,20 @@ export default function App() {
               </button>
             )}
 
-            <div className="flex items-center gap-2.5 bg-white/5 border border-white/10 rounded-xl px-3 py-1.5">
-              <span className="text-xs text-slate-300 font-medium">Model:</span>
-              <select
-                value={activeModel}
-                onChange={(e) => handleModelChange(e.target.value)}
-                className="bg-slate-900 text-indigo-200 text-xs font-semibold rounded-lg border border-indigo-400/30 px-2.5 py-1 focus:outline-none"
-              >
-                {(overview?.available_models || ['LightGBM', 'XGBoost', 'Random Forest', 'Logistic Regression']).map(
-                  (m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  )
-                )}
-              </select>
+            <div
+              className="flex items-center gap-2 bg-white/5 border border-white/15 rounded-xl px-3.5 py-2"
+              title="Automatically chosen from 5 tested AI & predictive models for highest accuracy on your data"
+            >
+              <Award className="w-4 h-4 text-amber-400 shrink-0" />
+              <div className="text-left leading-tight">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                  Auto-Selected Top Engine
+                </div>
+                <div className="text-xs font-bold text-indigo-200">
+                  {activeModel}
+                  {overview?.best_model_accuracy_pct ? ` (${overview.best_model_accuracy_pct}%)` : ''}
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -260,16 +253,16 @@ export default function App() {
         {loading ? (
           <div className="flex flex-col items-center justify-center py-24 text-slate-500 gap-3">
             <Loader2 className="w-8 h-8 animate-spin text-indigo-600" />
-            <p className="text-sm font-medium">Initializing ML models and SHAP explainers...</p>
+            <p className="text-sm font-medium">Training AI models and preparing customer insights...</p>
           </div>
         ) : error ? (
           <div className="bg-rose-50 border border-rose-200 rounded-2xl p-6 text-rose-900 flex items-start gap-3">
             <ServerCrash className="w-6 h-6 text-rose-600 shrink-0 mt-0.5" />
             <div>
-              <h3 className="font-bold text-sm">Backend Connection Error</h3>
+              <h3 className="font-bold text-sm">Connection Error</h3>
               <p className="text-xs mt-1">{error}</p>
               <p className="text-xs text-rose-700 mt-2 font-mono">
-                Start backend with: uvicorn backend.main:app --host 127.0.0.1 --port 8000
+                Start the server with: python run_app.py
               </p>
             </div>
           </div>
@@ -300,7 +293,7 @@ export default function App() {
       </main>
 
       <footer className="border-t border-slate-200 bg-white py-5 text-center text-xs text-slate-500">
-        RetentionIQ &bull; Active Dataset: <strong>{overview?.dataset || 'IBM Telco'}</strong> &bull; Live FastAPI + React + SHAP Workbench
+        RetentionIQ &bull; Active Data: <strong>{overview?.dataset || 'IBM Telco Customer Churn'}</strong> &bull; Best Engine: <strong>{activeModel}</strong>
       </footer>
     </div>
   );

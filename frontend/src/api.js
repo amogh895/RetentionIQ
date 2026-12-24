@@ -17,19 +17,18 @@ async function request(path, options = {}) {
 
 export const api = {
   health: () => request('/api/health'),
-  overview: (modelName = 'LightGBM') =>
-    request(`/api/overview?model_name=${encodeURIComponent(modelName)}`),
-  uploadDataset: (file, modelName = 'LightGBM') => {
+  overview: (modelName) =>
+    request(modelName ? `/api/overview?model_name=${encodeURIComponent(modelName)}` : '/api/overview'),
+  uploadDataset: (file) => {
     const form = new FormData();
     form.append('file', file);
-    form.append('model_name', modelName);
     return request('/api/dataset/upload', {
       method: 'POST',
       body: form,
     });
   },
-  resetDataset: (modelName = 'LightGBM') =>
-    request(`/api/dataset/reset?model_name=${encodeURIComponent(modelName)}`, {
+  resetDataset: () =>
+    request('/api/dataset/reset', {
       method: 'POST',
     }),
   predict: (payload) =>
@@ -51,10 +50,10 @@ export const api = {
     });
     return request(`/api/customers?${qs.toString()}`);
   },
-  batchPredict: (file, modelName = 'LightGBM', threshold = 0.21) => {
+  batchPredict: (file, modelName, threshold = 0.21) => {
     const form = new FormData();
     form.append('file', file);
-    form.append('model_name', modelName);
+    if (modelName) form.append('model_name', modelName);
     form.append('threshold', String(threshold));
     return request('/api/batch-predict', {
       method: 'POST',

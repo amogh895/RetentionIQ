@@ -41,10 +41,11 @@ def health_check():
     engine = get_engine()
     return {
         "status": "ok",
-        "service": "RetentionIQ ML Backend",
-        "dataset_name": engine.bundle.get("dataset_name", "IBM Telco Customer Churn"),
+        "service": "RetentionIQ AI Backend",
+        "dataset_name": engine.bundle.get("dataset_name", "IBM Telco Customer Churn (Default)"),
         "is_custom_dataset": bool(engine.bundle.get("is_custom_dataset", False)),
         "has_ground_truth": bool(engine.bundle.get("has_ground_truth", True)),
+        "best_model": engine.bundle.get("best_model", "Deep Learning (PyTorch)"),
         "models_loaded": list(engine.bundle["models"].keys()),
         "dataset_records": engine.bundle["total_dataset_rows"],
         "holdout_records": engine.bundle["test_rows"],
@@ -52,14 +53,14 @@ def health_check():
 
 
 @app.get("/api/overview")
-def get_overview(model_name: str = Query("LightGBM")):
+def get_overview(model_name: Optional[str] = Query(None)):
     return get_engine().get_overview(active_model=model_name)
 
 
 @app.post("/api/dataset/upload")
 async def upload_dataset_csv(
     file: UploadFile = File(...),
-    model_name: str = Form("LightGBM"),
+    model_name: Optional[str] = Form(None),
 ):
     if not file.filename or not file.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="Please upload a valid .csv file.")
@@ -83,7 +84,7 @@ async def upload_dataset_csv(
 
 
 @app.post("/api/dataset/reset")
-def reset_dataset(model_name: str = Query("LightGBM")):
+def reset_dataset(model_name: Optional[str] = Query(None)):
     engine = get_engine()
     engine.reset_default_dataset()
     return engine.get_overview(active_model=model_name)
@@ -101,7 +102,7 @@ def simulate_threshold(req: SimulationRequest):
 
 @app.get("/api/customers")
 def list_customers(
-    model_name: str = Query("LightGBM"),
+    model_name: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     risk_tier: Optional[str] = Query("all"),
     contract: Optional[str] = Query("all"),
@@ -123,7 +124,7 @@ def list_customers(
 @app.post("/api/batch-predict")
 async def batch_predict(
     file: UploadFile = File(...),
-    model_name: str = Form("LightGBM"),
+    model_name: Optional[str] = Form(None),
     threshold: float = Form(0.21),
 ):
     if not file.filename or not file.filename.lower().endswith(".csv"):

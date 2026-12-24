@@ -28,7 +28,15 @@ class CustomerInput(BaseModel):
     ] = "Electronic check"
     MonthlyCharges: float = Field(default=85.0, ge=10.0, le=200.0)
     TotalCharges: Optional[float] = Field(default=None, ge=0.0)
-    model_name: Literal["LightGBM", "XGBoost", "Random Forest", "Logistic Regression"] = "LightGBM"
+    model_name: Optional[
+        Literal[
+            "Deep Learning (PyTorch)",
+            "LightGBM",
+            "XGBoost",
+            "Random Forest",
+            "Logistic Regression",
+        ]
+    ] = None
 
 
 class ShapContribution(BaseModel):
@@ -63,7 +71,15 @@ class SimulationRequest(BaseModel):
     recovery_rate: float = Field(default=0.45, ge=0.05, le=1.0)
     capacity_pct: float = Field(default=0.30, ge=0.05, le=1.0)
     overflow_penalty: float = Field(default=30.0, ge=0.0, le=200.0)
-    model_name: Literal["LightGBM", "XGBoost", "Random Forest", "Logistic Regression"] = "LightGBM"
+    model_name: Optional[
+        Literal[
+            "Deep Learning (PyTorch)",
+            "LightGBM",
+            "XGBoost",
+            "Random Forest",
+            "Logistic Regression",
+        ]
+    ] = None
 
 
 class SimulationPoint(BaseModel):

@@ -40,6 +40,7 @@ from backend.config import (
     METRICS_JSON_PATH,
     NUM_FEATURES,
 )
+from backend.dl_model import PyTorchChurnClassifier
 from backend.schemas import (
     CustomerInput,
     PredictionResponse,
@@ -70,6 +71,8 @@ REQUIRED_INPUT_COLS = [
     "MonthlyCharges",
 ]
 
+DL_MODEL_NAME = "Deep Learning (PyTorch)"
+
 
 def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     """Clean raw/input Telco records and compute derived RetentionIQ features."""
@@ -78,7 +81,6 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     if "customerID" not in out.columns:
         out["customerID"] = [f"CUST-{i+1:04d}" for i in range(len(out))]
 
-    # Normalize TotalCharges and track raw blank values
     if "TotalCharges_is_blank" not in out.columns:
         if "TotalCharges" in out.columns:
             raw_tc = out["TotalCharges"]
@@ -119,7 +121,6 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
         (out["Contract"] == "Month-to-month") & (out["PaymentMethod"] == "Electronic check")
     ).astype(int)
 
-    # Parse churn target if present
     if "churn_label" not in out.columns and "Churn" in out.columns:
         churn_str = out["Churn"].astype(str).str.strip().str.lower()
         out["churn_label"] = churn_str.isin(["yes", "1", "true"]).astype(int)
@@ -130,13 +131,12 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def compute_statistical_tests(df: pd.DataFrame, target_col: str = "churn_label") -> Dict[str, Any]:
-    """Compute Chi-square / Odds Ratio and Mann-Whitney U hypothesis tests for the active dataset."""
+    """Compute contract, tenure, and billing comparisons for the active dataset."""
     if target_col not in df.columns or df[target_col].nunique() < 2:
         return {}
 
     is_m2m = (df["Contract"] == "Month-to-month").astype(int)
     tbl_m2m = pd.crosstab(is_m2m, df[target_col])
-    # Ensure full 2x2 table with Haldane correction if any cell is 0
     a = float(tbl_m2m.get(1, {}).get(1, 0))
     b = float(tbl_m2m.get(0, {}).get(1, 0))
     c = float(tbl_m2m.get(1, {}).get(0, 0))
@@ -187,7 +187,7 @@ def compute_statistical_tests(df: pd.DataFrame, target_col: str = "churn_label")
 
 
 def compute_decile_summary(y_true: np.ndarray, proba: np.ndarray) -> List[Dict[str, Any]]:
-    """Rank observations by predicted churn probability into deciles and compute lift & cumulative gains."""
+    """Rank observations by predicted churn probability into deciles and compute cumulative capture."""
     tmp = pd.DataFrame({"actual": y_true.astype(float), "pred_proba": proba.astype(float)})
     tmp = tmp.sort_values("pred_proba", ascending=False).reset_index(drop=True)
     n_bins = min(10, len(tmp))
@@ -218,6 +218,20 @@ def compute_decile_summary(y_true: np.ndarray, proba: np.ndarray) -> List[Dict[s
             }
         )
     return rows
+
+
+def _select_best_model(test_eval: Dict[str, Dict[str, Any]]) -> str:
+    """Select the single top-performing model using holdout ranking accuracy with calibration tie-break."""
+    def _rank_key(item: Tuple[str, Dict[str, Any]]) -> Tuple[float, float, float]:
+        _, metrics = item
+        return (
+            round(float(metrics["roc_auc"]), 4),
+            round(float(metrics["pr_auc"]), 4),
+            -round(float(metrics["brier_score"]), 4),
+        )
+
+    best_name, _ = max(test_eval.items(), key=_rank_key)
+    return best_name
 
 
 def _build_feature_group_map(preprocessor: ColumnTransformer) -> List[Tuple[str, List[int]]]:
@@ -259,7 +273,7 @@ def _extract_positive_shap(raw_shap: Any, expected_value: Any) -> Tuple[np.ndarr
 
 
 class RetentionIQEngine:
-    """In-memory ML inference, SHAP explainability, dynamic dataset training, and policy engine."""
+    """In-memory Deep Learning + ML inference, explainability, dynamic CSV training, and planning engine."""
 
     def __init__(self) -> None:
         self.bundle: Dict[str, Any] = {}
@@ -270,18 +284,12 @@ class RetentionIQEngine:
     def _load_or_train_default(self) -> None:
         ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
         if BUNDLE_PATH.exists():
-            loaded = joblib.load(BUNDLE_PATH)
-            # Backfill new metadata fields cleanly if loading older cached bundle
-            if "dataset_name" not in loaded:
-                loaded["dataset_name"] = "Telco-Customer-Churn-Cleaned.csv (Default IBM Telco)"
-                loaded["is_custom_dataset"] = False
-                loaded["has_ground_truth"] = True
-            self.bundle = loaded
+            self.bundle = joblib.load(BUNDLE_PATH)
         else:
             df = pd.read_csv(CLEAN_DATA_PATH)
             self.bundle = self._train_bundle_from_df(
                 df,
-                dataset_name="Telco-Customer-Churn-Cleaned.csv (Default IBM Telco)",
+                dataset_name="IBM Telco Customer Churn (Default)",
                 is_custom=False,
                 use_cached_cv=True,
             )
@@ -291,14 +299,21 @@ class RetentionIQEngine:
         self._init_explainers()
 
     def _init_explainers(self) -> None:
-        self.explainers = {
-            "LightGBM": shap.TreeExplainer(self.bundle["models"]["LightGBM"]),
-        }
+        self.explainers = {}
+        best = self.bundle.get("best_model", DL_MODEL_NAME)
+        if best in ("LightGBM", "XGBoost", "Random Forest"):
+            self.explainers[best] = shap.TreeExplainer(self.bundle["models"][best])
 
     def _get_explainer(self, model_name: str) -> Any:
         if model_name not in self.explainers:
             self.explainers[model_name] = shap.TreeExplainer(self.bundle["models"][model_name])
         return self.explainers[model_name]
+
+    def _resolve_model_name(self, model_name: Optional[str]) -> str:
+        best = str(self.bundle.get("best_model", DL_MODEL_NAME))
+        if model_name and model_name in self.bundle["models"]:
+            return model_name
+        return best
 
     def _train_bundle_from_df(
         self,
@@ -309,15 +324,15 @@ class RetentionIQEngine:
     ) -> Dict[str, Any]:
         missing = [c for c in REQUIRED_INPUT_COLS if c not in df_raw.columns]
         if missing:
-            raise ValueError(f"CSV is missing required Telco feature columns: {', '.join(missing)}")
+            raise ValueError(f"CSV is missing required customer columns: {', '.join(missing)}")
 
         df = engineer_features(df_raw)
         if "churn_label" not in df.columns:
-            raise ValueError("Labeled training requires a 'Churn' (Yes/No) or 'churn_label' (1/0) column.")
+            raise ValueError("Training a new CSV requires a 'Churn' (Yes/No) or 'churn_label' (1/0) column.")
         if len(df) < 30:
-            raise ValueError("Dataset must contain at least 30 rows to run stratified modeling and validation.")
+            raise ValueError("Dataset must contain at least 30 rows for training and testing.")
         if df["churn_label"].nunique() < 2 or df["churn_label"].value_counts().min() < 5:
-            raise ValueError("Dataset must contain at least 5 retained and 5 churned examples for stratified CV.")
+            raise ValueError("Dataset must contain at least 5 retained and 5 churned customers.")
 
         X = df[FEATURES]
         y = df["churn_label"].astype(int)
@@ -340,14 +355,15 @@ class RetentionIQEngine:
         X_train_trans = preprocessor.fit_transform(X_train)
         X_test_trans = preprocessor.transform(X_test)
 
-        models = {
-            "Logistic Regression": LogisticRegression(C=0.5, max_iter=1000, random_state=42),
-            "Random Forest": RandomForestClassifier(
-                n_estimators=100 if is_custom else 150,
-                max_depth=7,
-                min_samples_leaf=15,
+        models: Dict[str, Any] = {
+            DL_MODEL_NAME: PyTorchChurnClassifier(
+                hidden_dim=64,
+                dropout=0.25,
+                lr=4e-3,
+                weight_decay=1e-3,
+                epochs=28,
+                batch_size=512,
                 random_state=42,
-                n_jobs=1,
             ),
             "XGBoost": XGBClassifier(
                 n_estimators=100 if is_custom else 120,
@@ -368,11 +384,20 @@ class RetentionIQEngine:
                 n_jobs=1,
                 verbose=-1,
             ),
+            "Random Forest": RandomForestClassifier(
+                n_estimators=100 if is_custom else 150,
+                max_depth=7,
+                min_samples_leaf=15,
+                random_state=42,
+                n_jobs=1,
+            ),
+            "Logistic Regression": LogisticRegression(C=0.5, max_iter=1000, random_state=42),
         }
 
         target_splits = 3 if is_custom else 5
         n_splits = min(target_splits, int(y_train.value_counts().min()))
         cv = StratifiedKFold(n_splits=max(2, n_splits), shuffle=True, random_state=42)
+
         cv_results: Dict[str, Any] = {}
         test_eval: Dict[str, Any] = {}
         test_probas: Dict[str, np.ndarray] = {}
@@ -385,11 +410,31 @@ class RetentionIQEngine:
         for name, clf in models.items():
             if use_cached_cv and existing_metrics.get("cv_results", {}).get(name):
                 cv_results[name] = existing_metrics["cv_results"][name]
+            elif name == DL_MODEL_NAME:
+                # Fast 2-fold validation pass before final neural network fit
+                fast_dl = PyTorchChurnClassifier(epochs=14, batch_size=512, lr=5e-3, random_state=42)
+                dl_cv = StratifiedKFold(n_splits=2, shuffle=True, random_state=42)
+                scores = cross_validate(
+                    fast_dl,
+                    X_train_trans,
+                    y_train.to_numpy(),
+                    cv=dl_cv,
+                    scoring=["roc_auc", "average_precision", "balanced_accuracy", "neg_brier_score"],
+                    n_jobs=1,
+                )
+                cv_results[name] = {
+                    "cv_roc_auc_mean": float(scores["test_roc_auc"].mean()),
+                    "cv_roc_auc_std": float(scores["test_roc_auc"].std()),
+                    "cv_pr_auc_mean": float(scores["test_average_precision"].mean()),
+                    "cv_pr_auc_std": float(scores["test_average_precision"].std()),
+                    "cv_bal_acc_mean": float(scores["test_balanced_accuracy"].mean()),
+                    "cv_brier_mean": float(-scores["test_neg_brier_score"].mean()),
+                }
             else:
                 scores = cross_validate(
                     clf,
                     X_train_trans,
-                    y_train,
+                    y_train.to_numpy(),
                     cv=cv,
                     scoring=["roc_auc", "average_precision", "balanced_accuracy", "neg_brier_score"],
                     n_jobs=1,
@@ -403,7 +448,7 @@ class RetentionIQEngine:
                     "cv_brier_mean": float(-scores["test_neg_brier_score"].mean()),
                 }
 
-            clf.fit(X_train_trans, y_train)
+            clf.fit(X_train_trans, y_train.to_numpy())
             proba = clf.predict_proba(X_test_trans)[:, 1]
             test_probas[name] = proba
             pred = (proba >= 0.5).astype(int)
@@ -420,11 +465,13 @@ class RetentionIQEngine:
                 "tp": int(cm[1, 1]),
             }
 
+        best_model = _select_best_model(test_eval)
+
         holdout_df = df.loc[X_test.index].copy().reset_index(drop=True)
         for name, proba in test_probas.items():
             holdout_df[f"prob_{name}"] = proba
 
-        holdout_df["pred_proba"] = holdout_df["prob_LightGBM"]
+        holdout_df["pred_proba"] = holdout_df[f"prob_{best_model}"]
         holdout_df = holdout_df.sort_values("pred_proba", ascending=False).reset_index(drop=True)
         n_deciles = min(10, len(holdout_df))
         holdout_df["decile"] = pd.qcut(
@@ -442,6 +489,7 @@ class RetentionIQEngine:
             "dataset_name": dataset_name,
             "is_custom_dataset": is_custom,
             "has_ground_truth": True,
+            "best_model": best_model,
             "preprocessor": preprocessor,
             "models": models,
             "X_train_mean": X_train_trans.mean(axis=0),
@@ -472,16 +520,16 @@ class RetentionIQEngine:
             self.feature_groups = _build_feature_group_map(self.bundle["preprocessor"])
             self._init_explainers()
         else:
-            # Unlabeled scoring CSV: keep current trained models & score every row as active cohort
             missing = [c for c in REQUIRED_INPUT_COLS if c not in df_raw.columns]
             if missing:
-                raise ValueError(f"CSV is missing required Telco feature columns: {', '.join(missing)}")
+                raise ValueError(f"CSV is missing required customer columns: {', '.join(missing)}")
             df = engineer_features(df_raw)
             X_trans = self.bundle["preprocessor"].transform(df[FEATURES])
             scored_df = df.copy().reset_index(drop=True)
             for name, clf in self.bundle["models"].items():
                 scored_df[f"prob_{name}"] = clf.predict_proba(X_trans)[:, 1]
-            scored_df["pred_proba"] = scored_df["prob_LightGBM"]
+            best_model = self._resolve_model_name(None)
+            scored_df["pred_proba"] = scored_df[f"prob_{best_model}"]
             scored_df["churn_label"] = (scored_df["pred_proba"] >= 0.5).astype(int)
             scored_df = scored_df.sort_values("pred_proba", ascending=False).reset_index(drop=True)
             n_deciles = min(10, len(scored_df))
@@ -491,7 +539,7 @@ class RetentionIQEngine:
 
             self.bundle = {
                 **self.bundle,
-                "dataset_name": f"{filename} (Unlabeled Scoring Cohort)",
+                "dataset_name": f"{filename} (Scored Customer List)",
                 "is_custom_dataset": True,
                 "has_ground_truth": False,
                 "holdout_df": scored_df,
@@ -512,15 +560,11 @@ class RetentionIQEngine:
         """Restore the default IBM Telco dataset and cached/trained models."""
         if BUNDLE_PATH.exists():
             self.bundle = joblib.load(BUNDLE_PATH)
-            if "dataset_name" not in self.bundle:
-                self.bundle["dataset_name"] = "Telco-Customer-Churn-Cleaned.csv (Default IBM Telco)"
-                self.bundle["is_custom_dataset"] = False
-                self.bundle["has_ground_truth"] = True
         else:
             df = pd.read_csv(CLEAN_DATA_PATH)
             self.bundle = self._train_bundle_from_df(
                 df,
-                dataset_name="Telco-Customer-Churn-Cleaned.csv (Default IBM Telco)",
+                dataset_name="IBM Telco Customer Churn (Default)",
                 is_custom=False,
                 use_cached_cv=True,
             )
@@ -530,13 +574,12 @@ class RetentionIQEngine:
         self._init_explainers()
         return self.get_overview()
 
-    def get_overview(self, active_model: str = "LightGBM") -> Dict[str, Any]:
+    def get_overview(self, active_model: Optional[str] = None) -> Dict[str, Any]:
         holdout_df: pd.DataFrame = self.bundle["holdout_df"]
         has_gt = bool(self.bundle.get("has_ground_truth", True))
-        if active_model not in self.bundle["models"]:
-            active_model = "LightGBM"
+        best_model = self._resolve_model_name(active_model)
 
-        sim = self.simulate_policy(SimulationRequest(model_name=active_model))  # type: ignore[arg-type]
+        sim = self.simulate_policy(SimulationRequest(model_name=best_model))  # type: ignore[arg-type]
         y_true = holdout_df["churn_label"].to_numpy(dtype=int)
 
         roc_curves: Dict[str, List[Dict[str, float]]] = {}
@@ -585,7 +628,7 @@ class RetentionIQEngine:
             grouped.sort(key=lambda x: x["importance"], reverse=True)
             global_importance[name] = grouped[:10]
 
-        metric_col = "churn_label" if has_gt else f"prob_{active_model}"
+        metric_col = "churn_label" if has_gt else f"prob_{best_model}"
 
         def _segment_rates(col: str) -> List[Dict[str, Any]]:
             grp = (
@@ -618,10 +661,30 @@ class RetentionIQEngine:
             for _, r in sec_df.sort_values("sec_bucket").iterrows()
         ]
 
-        active_proba = holdout_df[f"prob_{active_model}"]
+        # Build plain-English ranked comparison table
+        test_eval = self.bundle["test_evaluations"]
+        ranked_models = sorted(
+            test_eval.items(),
+            key=lambda kv: (round(kv[1]["roc_auc"], 4), round(kv[1]["pr_auc"], 4), -round(kv[1]["brier_score"], 4)),
+            reverse=True,
+        )
+        model_rankings = [
+            {
+                "name": m_name,
+                "accuracy_score": round(float(m_metrics["roc_auc"]) * 100.0, 1),
+                "reliability_score": round((1.0 - float(m_metrics["brier_score"])) * 100.0, 1),
+                "is_selected": m_name == self.bundle.get("best_model", best_model),
+                "is_deep_learning": m_name == DL_MODEL_NAME,
+            }
+            for m_name, m_metrics in ranked_models
+        ]
+
+        active_proba = holdout_df[f"prob_{best_model}"]
+        best_eval = test_eval.get(best_model, {})
+
         return {
             "project_name": "RetentionIQ",
-            "dataset": self.bundle.get("dataset_name", "IBM Telco Customer Churn"),
+            "dataset": self.bundle.get("dataset_name", "IBM Telco Customer Churn (Default)"),
             "is_custom_dataset": bool(self.bundle.get("is_custom_dataset", False)),
             "has_ground_truth": has_gt,
             "sample_size_total": self.bundle["total_dataset_rows"],
@@ -631,11 +694,14 @@ class RetentionIQEngine:
             "baseline_churn_rate": self.bundle["baseline_churn_rate"],
             "test_churn_rate": self.bundle["test_churn_rate"],
             "available_models": list(self.bundle["models"].keys()),
-            "default_model": active_model,
+            "best_model": self.bundle.get("best_model", best_model),
+            "best_model_accuracy_pct": round(float(best_eval.get("roc_auc", 0.0)) * 100.0, 1),
+            "default_model": best_model,
+            "model_rankings": model_rankings,
             "statistical_tests": self.bundle["statistical_tests"],
             "cv_results": self.bundle["cv_results"],
-            "test_evaluations": self.bundle["test_evaluations"],
-            "decile_lift_summary": decile_by_model.get(active_model, self.bundle["decile_lift_summary"]),
+            "test_evaluations": test_eval,
+            "decile_lift_summary": decile_by_model.get(best_model, self.bundle["decile_lift_summary"]),
             "decile_by_model": decile_by_model,
             "default_simulation": sim.model_dump(),
             "roc_curves": roc_curves,
@@ -657,7 +723,12 @@ class RetentionIQEngine:
     def _compute_shap_contributions(
         self, model_name: str, row_raw: pd.Series, row_trans: np.ndarray
     ) -> Tuple[List[ShapContribution], float]:
-        if model_name == "Logistic Regression":
+        if model_name == DL_MODEL_NAME:
+            dl_clf: PyTorchChurnClassifier = self.bundle["models"][DL_MODEL_NAME]
+            sv_1d, base_val = dl_clf.compute_integrated_gradients(
+                row_trans[0], self.bundle["X_train_mean"], steps=16
+            )
+        elif model_name == "Logistic Regression":
             lr: LogisticRegression = self.bundle["models"]["Logistic Regression"]
             x_mean = self.bundle["X_train_mean"]
             sv_1d = (row_trans[0] - x_mean) * lr.coef_[0]
@@ -691,31 +762,31 @@ class RetentionIQEngine:
 
     def _build_playbook(self, row: pd.Series, prob: float) -> Tuple[str, str, str, List[str]]:
         if prob < 0.25:
-            tier = "Tier 1: Low Risk (< 25%)"
+            tier = "Low Risk (Under 25%)"
             level = "low"
-            action = "Organic Loyalty — Maintain standard billing lifecycle with zero retention concessions."
+            action = "Customer looks happy — keep on standard billing with no special discount needed."
         elif prob < 0.45:
-            tier = "Tier 2: Moderate Risk (25% – 45%)"
+            tier = "Moderate Risk (25% – 45%)"
             level = "moderate"
-            action = "Automated Digital Nudge — Send autopay enrollment credit & complimentary add-on trial."
+            action = "Send an automated check-in email with an autopay credit or free add-on trial."
         else:
-            tier = "Tier 3: Priority At-Risk (≥ 45%)"
+            tier = "High Risk — Call Immediately (45%+)"
             level = "high"
-            action = "Mandatory Outbound Retention Call — Deploy senior agent with contract lock-in & bundle offer."
+            action = "Assign a retention specialist to call now with a 1-year loyalty discount + security bundle."
 
         playbook: List[str] = []
         if row["Contract"] == "Month-to-month":
-            playbook.append("Offer 15% loyalty discount to migrate from Month-to-Month to a 1-Year contract lock-in.")
+            playbook.append("Offer a 15% loyalty discount to switch from Month-to-Month to a 1-Year plan.")
         if row["PaymentMethod"] == "Electronic check":
-            playbook.append("Incentivize transition from Electronic Check to Bank/Card Autopay with a $10 one-time bill credit.")
+            playbook.append("Offer a $10 one-time bill credit to switch from Electronic Check to automatic Bank/Card autopay.")
         if int(row["security_services_count"]) == 0 and row["InternetService"] != "No":
-            playbook.append("Bundle complimentary 3-month OnlineSecurity + TechSupport trial to build service stickiness.")
+            playbook.append("Include 3 free months of Online Security & Tech Support to increase product value.")
         if row["InternetService"] == "Fiber optic" and float(row["MonthlyCharges"]) >= 75:
-            playbook.append("Audit Fiber Optic pricing sensitivity; offer speed-tier optimization or multi-service bundle rebate.")
+            playbook.append("Review their Fiber Internet bill and offer a bundle discount or right-sized speed tier.")
         if int(row["tenure"]) <= 12:
-            playbook.append("Trigger early-tenure (0–12 mo) onboarding concierge check-in to prevent early attrition.")
+            playbook.append("Schedule a first-year customer care check-in to resolve any setup or billing friction.")
         if not playbook:
-            playbook.append("Account exhibits resilient tenure and commitment signals; keep in passive monitoring queue.")
+            playbook.append("Customer shows strong loyalty signals; continue standard service with no discount needed.")
 
         return tier, level, action, playbook
 
@@ -729,7 +800,7 @@ class RetentionIQEngine:
         for name, clf in self.bundle["models"].items():
             all_probs[name] = round(float(clf.predict_proba(X_trans)[0, 1]), 4)
 
-        active_model = payload.model_name
+        active_model = self._resolve_model_name(payload.model_name)
         prob = all_probs[active_model]
         clipped = min(max(prob, 1e-6), 1.0 - 1e-6)
         log_odds = round(float(math.log(clipped / (1.0 - clipped))), 4)
@@ -759,7 +830,7 @@ class RetentionIQEngine:
             estimated_expected_ltv_at_risk=round(prob * 650.0, 2),
             all_model_probabilities=all_probs,
             engineered_features=engineered,
-            shap_drivers=shap_drivers[:12],
+            shap_drivers=shap_drivers[:10],
             retention_playbook=playbook,
         )
 
@@ -803,7 +874,8 @@ class RetentionIQEngine:
     def simulate_policy(self, req: SimulationRequest) -> SimulationResponse:
         holdout_df: pd.DataFrame = self.bundle["holdout_df"]
         y_true = holdout_df["churn_label"].to_numpy(dtype=int)
-        proba = holdout_df[f"prob_{req.model_name}"].to_numpy(dtype=float)
+        model_name = self._resolve_model_name(req.model_name)
+        proba = holdout_df[f"prob_{model_name}"].to_numpy(dtype=float)
 
         cohort_size = len(y_true)
         total_churners = int(y_true.sum())
@@ -816,7 +888,7 @@ class RetentionIQEngine:
         optimal = max(curve, key=lambda p: p.net_savings)
 
         return SimulationResponse(
-            model_name=req.model_name,
+            model_name=model_name,
             cohort_size=cohort_size,
             total_churners=total_churners,
             capacity_limit=capacity_limit,
@@ -829,7 +901,7 @@ class RetentionIQEngine:
 
     def get_customers(
         self,
-        model_name: str = "LightGBM",
+        model_name: Optional[str] = None,
         search: Optional[str] = None,
         risk_tier: Optional[str] = None,
         contract: Optional[str] = None,
@@ -838,9 +910,8 @@ class RetentionIQEngine:
         page_size: int = 20,
     ) -> Dict[str, Any]:
         df: pd.DataFrame = self.bundle["holdout_df"].copy()
-        prob_col = f"prob_{model_name}"
-        if prob_col not in df.columns:
-            prob_col = "prob_LightGBM"
+        resolved = self._resolve_model_name(model_name)
+        prob_col = f"prob_{resolved}"
 
         df["active_prob"] = df[prob_col]
         df = df.sort_values("active_prob", ascending=False).reset_index(drop=True)
@@ -910,25 +981,27 @@ class RetentionIQEngine:
             "page": page,
             "page_size": page_size,
             "total_pages": max(1, math.ceil(total / page_size)),
+            "active_model": resolved,
             "items": records,
         }
 
     def score_batch_dataframe(
-        self, df_raw: pd.DataFrame, model_name: str = "LightGBM", threshold: float = 0.21
+        self, df_raw: pd.DataFrame, model_name: Optional[str] = None, threshold: float = 0.21
     ) -> Dict[str, Any]:
         missing = [c for c in REQUIRED_INPUT_COLS if c not in df_raw.columns]
         if missing:
             raise ValueError(f"Missing required columns in uploaded CSV: {', '.join(missing)}")
 
+        resolved = self._resolve_model_name(model_name)
         df_clean = engineer_features(df_raw)
         X_trans = self.bundle["preprocessor"].transform(df_clean[FEATURES])
-        clf = self.bundle["models"][model_name]
+        clf = self.bundle["models"][resolved]
         probs = clf.predict_proba(X_trans)[:, 1]
 
         df_clean["churn_probability"] = np.round(probs, 4)
         df_clean["flagged_for_retention"] = (probs >= threshold).astype(int)
         df_clean["risk_level"] = np.where(
-            probs >= 0.45, "Priority At-Risk", np.where(probs >= 0.25, "Moderate Risk", "Low Risk")
+            probs >= 0.45, "High Risk", np.where(probs >= 0.25, "Moderate Risk", "Low Risk")
         )
         df_clean["expected_ltv_at_risk"] = np.round(probs * 650.0, 2)
 
@@ -943,7 +1016,7 @@ class RetentionIQEngine:
             "low_risk_count": int((probs < 0.25).sum()),
             "total_expected_ltv_at_risk": round(float(df_sorted["expected_ltv_at_risk"].sum()), 2),
             "threshold_used": threshold,
-            "model_used": model_name,
+            "model_used": resolved,
         }
 
         preview_cols = [

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Cpu, Loader2, Sparkles, UserCheck } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Loader2, Sparkles, UserCheck } from 'lucide-react';
 import { api } from '../api';
 
 export const DEFAULT_CUSTOMER = {
@@ -27,11 +27,11 @@ export const DEFAULT_CUSTOMER = {
 
 const PRESETS = [
   {
-    label: 'High-Risk Fiber M2M',
+    label: 'High-Risk Monthly Fiber',
     data: { ...DEFAULT_CUSTOMER },
   },
   {
-    label: 'Moderate Transitioning DSL',
+    label: 'Medium-Risk DSL Plan',
     data: {
       customerID: 'SIM-4102',
       gender: 'Male',
@@ -56,7 +56,7 @@ const PRESETS = [
     },
   },
   {
-    label: 'Loyal 2-Year Security Bundle',
+    label: 'Loyal 2-Year Bundle',
     data: {
       customerID: 'SIM-9088',
       gender: 'Female',
@@ -84,7 +84,7 @@ const PRESETS = [
 
 const INTERNET_ADDONS = [
   { key: 'OnlineSecurity', label: 'Online Security' },
-  { key: 'OnlineBackup', label: 'Online Backup' },
+  { key: 'OnlineBackup', label: 'Cloud Backup' },
   { key: 'DeviceProtection', label: 'Device Protection' },
   { key: 'TechSupport', label: 'Tech Support' },
   { key: 'StreamingTV', label: 'Streaming TV' },
@@ -149,7 +149,7 @@ export default function PredictTab({ activeModel, seededCustomer }) {
   };
 
   const probPct = result ? (result.churn_probability * 100).toFixed(1) : '--';
-  const maxAbsShap = result?.shap_drivers?.length
+  const maxAbsDriver = result?.shap_drivers?.length
     ? Math.max(0.05, ...result.shap_drivers.map((d) => Math.abs(d.shap_value)))
     : 1;
 
@@ -165,14 +165,20 @@ export default function PredictTab({ activeModel, seededCustomer }) {
     high: 'bg-rose-500',
   };
 
+  const strengthLabel = (val) => {
+    const a = Math.abs(val);
+    if (a >= 0.45) return 'Strong impact';
+    if (a >= 0.15) return 'Moderate impact';
+    return 'Small impact';
+  };
+
   return (
     <div className="space-y-6">
-      {/* Presets Header */}
       <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h2 className="text-lg font-bold text-slate-900">Live Customer Churn Predictor &amp; SHAP Inspector</h2>
+          <h2 className="text-lg font-bold text-slate-900">Check Any Customer&apos;s Cancellation Risk</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Adjust subscriber attributes to run real-time inference via <code className="text-indigo-600 font-semibold">POST /api/predict</code> and inspect exact TreeExplainer feature attributions.
+            Adjust a customer&apos;s plan details below to see how likely they are to leave, why, and what offer to send.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -192,18 +198,17 @@ export default function PredictTab({ activeModel, seededCustomer }) {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Input Controls */}
+        {/* Customer Profile Controls */}
         <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-            <h3 className="text-sm font-bold text-slate-800">Subscriber Profile ({form.customerID})</h3>
-            <span className="text-[11px] font-mono text-slate-500">Model: {activeModel}</span>
+            <h3 className="text-sm font-bold text-slate-800">Customer Details ({form.customerID})</h3>
+            <span className="text-[11px] text-slate-500">Engine: {activeModel}</span>
           </div>
 
-          {/* Sliders */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
               <div className="flex justify-between text-xs font-semibold text-slate-700">
-                <span>Tenure</span>
+                <span>Months With Company</span>
                 <span className="font-mono text-indigo-700">{form.tenure} mos</span>
               </div>
               <input
@@ -218,7 +223,7 @@ export default function PredictTab({ activeModel, seededCustomer }) {
 
             <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
               <div className="flex justify-between text-xs font-semibold text-slate-700">
-                <span>Monthly Charges</span>
+                <span>Monthly Bill</span>
                 <span className="font-mono text-indigo-700">${form.MonthlyCharges.toFixed(2)}</span>
               </div>
               <input
@@ -233,10 +238,9 @@ export default function PredictTab({ activeModel, seededCustomer }) {
             </div>
           </div>
 
-          {/* Core Risk Drivers */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
             <div>
-              <label className="font-semibold text-slate-700 block mb-1">Contract Type</label>
+              <label className="font-semibold text-slate-700 block mb-1">Contract Length</label>
               <select
                 value={form.Contract}
                 onChange={(e) => updateField('Contract', e.target.value)}
@@ -263,7 +267,7 @@ export default function PredictTab({ activeModel, seededCustomer }) {
             </div>
 
             <div>
-              <label className="font-semibold text-slate-700 block mb-1">Internet Service</label>
+              <label className="font-semibold text-slate-700 block mb-1">Internet Type</label>
               <select
                 value={form.InternetService}
                 onChange={(e) => updateField('InternetService', e.target.value)}
@@ -288,10 +292,9 @@ export default function PredictTab({ activeModel, seededCustomer }) {
             </div>
           </div>
 
-          {/* Security & Streaming Add-ons */}
           <div>
             <div className="text-xs font-semibold text-slate-700 mb-2">
-              Service Bundles &amp; Sticky Security Add-ons
+              Extra Services &amp; Protection Add-ons
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
               {INTERNET_ADDONS.map(({ key: addon, label }) => {
@@ -321,17 +324,16 @@ export default function PredictTab({ activeModel, seededCustomer }) {
             </div>
           </div>
 
-          {/* Demographics & Phone */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs pt-2 border-t border-slate-100">
             <div>
-              <label className="font-semibold text-slate-600 block mb-1">Senior Citizen</label>
+              <label className="font-semibold text-slate-600 block mb-1">Age 65+</label>
               <select
                 value={form.SeniorCitizen}
                 onChange={(e) => updateField('SeniorCitizen', Number(e.target.value))}
                 className="w-full rounded-lg border border-slate-300 p-1.5"
               >
-                <option value={0}>No (0)</option>
-                <option value={1}>Yes (1)</option>
+                <option value={0}>No</option>
+                <option value={1}>Yes</option>
               </select>
             </div>
             <div>
@@ -377,7 +379,7 @@ export default function PredictTab({ activeModel, seededCustomer }) {
                 onChange={(e) => setAutoTotal(e.target.checked)}
                 className="accent-indigo-600"
               />
-              Auto-estimate TotalCharges (tenure &times; monthly)
+              Auto-calculate Total Paid So Far (months &times; monthly bill)
             </label>
             {!autoTotal && (
               <input
@@ -392,7 +394,7 @@ export default function PredictTab({ activeModel, seededCustomer }) {
           </div>
         </div>
 
-        {/* Live Output & SHAP Attribution */}
+        {/* Live Output */}
         <div className="lg:col-span-6 space-y-5">
           {error && (
             <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs">
@@ -400,11 +402,10 @@ export default function PredictTab({ activeModel, seededCustomer }) {
             </div>
           )}
 
-          {/* Probability Score Card */}
           <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                Real-Time Churn Prediction ({activeModel})
+                Chance Customer Will Leave
               </span>
               {loading && <Loader2 className="w-4 h-4 text-indigo-600 animate-spin" />}
             </div>
@@ -412,18 +413,16 @@ export default function PredictTab({ activeModel, seededCustomer }) {
             {result && (
               <>
                 <div className="flex flex-wrap items-baseline justify-between gap-4 mt-3">
-                  <div className="flex items-baseline gap-3">
+                  <div className="flex items-baseline gap-2">
                     <span className="text-4xl font-black font-mono text-slate-900">{probPct}%</span>
-                    <span className="text-xs font-mono text-slate-500">
-                      Log-odds: {result.log_odds >= 0 ? `+${result.log_odds}` : result.log_odds}
-                    </span>
+                    <span className="text-xs text-slate-500">risk of cancelling</span>
                   </div>
                   <div className="text-right">
                     <div className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
-                      Expected LTV at Risk
+                      Annual Revenue at Risk
                     </div>
                     <div className="text-lg font-bold font-mono text-slate-900">
-                      ${result.estimated_expected_ltv_at_risk.toFixed(2)}
+                      ${result.estimated_expected_ltv_at_risk.toFixed(0)}
                     </div>
                   </div>
                 </div>
@@ -446,65 +445,38 @@ export default function PredictTab({ activeModel, seededCustomer }) {
                   </div>
                   <p className="text-xs mt-1">{result.recommended_action}</p>
                 </div>
-
-                {/* Multi-model consensus */}
-                <div className="mt-4 pt-4 border-t border-slate-100">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-2 flex items-center gap-1.5">
-                    <Cpu className="w-3.5 h-3.5" /> Multi-Model Consensus
-                  </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                    {Object.entries(result.all_model_probabilities).map(([mName, p]) => (
-                      <div
-                        key={mName}
-                        className={`p-2 rounded-lg border text-xs ${
-                          mName === activeModel
-                            ? 'bg-indigo-50 border-indigo-300 font-semibold'
-                            : 'bg-slate-50 border-slate-200'
-                        }`}
-                      >
-                        <div className="text-[10px] text-slate-500 truncate">{mName}</div>
-                        <div className="font-mono font-bold text-slate-900 mt-0.5">
-                          {(p * 100).toFixed(1)}%
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
               </>
             )}
           </div>
 
-          {/* SHAP Drivers Chart */}
           {result && (
             <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
-              <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                    <Sparkles className="w-4 h-4 text-indigo-600" />
-                    Live SHAP Feature Attribution (Top Drivers)
-                  </h3>
-                  <p className="text-[11px] text-slate-500">
-                    Base log-odds: {result.base_log_odds.toFixed(3)} &bull; Red pushes churn risk up, Green protects retention
-                  </p>
-                </div>
+              <div className="pb-3 border-b border-slate-100">
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-indigo-600" />
+                  Why This Customer Got This Score
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Red bars push risk up &bull; Green bars help keep the customer loyal
+                </p>
               </div>
 
               <div className="space-y-2.5 mt-4">
-                {result.shap_drivers.slice(0, 8).map((d) => {
-                  const widthPct = Math.min(100, (Math.abs(d.shap_value) / maxAbsShap) * 100);
+                {result.shap_drivers.slice(0, 7).map((d) => {
+                  const widthPct = Math.min(100, (Math.abs(d.shap_value) / maxAbsDriver) * 100);
                   const isRisk = d.shap_value >= 0;
                   return (
                     <div key={d.feature} className="text-xs">
                       <div className="flex justify-between items-center mb-1">
                         <span className="font-medium text-slate-700">
-                          {d.label}: <span className="font-mono text-slate-500">{d.value}</span>
+                          {d.label}: <span className="font-semibold text-slate-900">{d.value}</span>
                         </span>
                         <span
-                          className={`font-mono font-bold ${
+                          className={`text-[11px] font-semibold ${
                             isRisk ? 'text-rose-600' : 'text-emerald-600'
                           }`}
                         >
-                          {isRisk ? `+${d.shap_value.toFixed(3)}` : d.shap_value.toFixed(3)}
+                          {isRisk ? `Raises risk (${strengthLabel(d.shap_value)})` : `Keeps loyal (${strengthLabel(d.shap_value)})`}
                         </span>
                       </div>
                       <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
@@ -522,12 +494,11 @@ export default function PredictTab({ activeModel, seededCustomer }) {
             </div>
           )}
 
-          {/* Actionable Playbook */}
           {result && (
             <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
               <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5 mb-3">
                 <UserCheck className="w-4 h-4 text-emerald-600" />
-                Recommended Retention Playbook
+                Suggested Retention Actions
               </h3>
               <ul className="space-y-2">
                 {result.retention_playbook.map((item, idx) => (

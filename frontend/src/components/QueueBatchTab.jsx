@@ -11,7 +11,6 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
   const [page, setPage] = useState(1);
   const [loadingQueue, setLoadingQueue] = useState(false);
 
-  // Batch scoring state
   const [batchFile, setBatchFile] = useState(null);
   const [batchThreshold, setBatchThreshold] = useState(0.21);
   const [batchResult, setBatchResult] = useState(null);
@@ -83,7 +82,7 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `retentioniq_scored_${activeModel.toLowerCase().replace(/\s+/g, '_')}.csv`;
+    a.download = 'retentioniq_scored_customers.csv';
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -94,29 +93,33 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
     return 'bg-emerald-100 text-emerald-800 border-emerald-200';
   };
 
+  const tierText = (lvl) => {
+    if (lvl === 'high') return 'High Risk';
+    if (lvl === 'moderate') return 'Moderate';
+    return 'Low Risk';
+  };
+
   return (
     <div className="space-y-8">
-      {/* Live Retention Priority Queue */}
       <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-100 pb-4">
           <div>
             <h2 className="text-lg font-bold text-slate-900">
-              Live Holdout Priority Queue ({customers.total} Accounts)
+              Customer Priority Call List ({customers.total.toLocaleString()} Accounts)
             </h2>
             <p className="text-xs text-slate-500">
-              Real IBM Telco holdout customers ranked by {activeModel} churn probability. Click Inspect to open SHAP drivers.
+              Ranked highest risk first by {activeModel}. Click Check Drivers to see why a customer is at risk and what offer to make.
             </p>
           </div>
           {loadingQueue && <Loader2 className="w-4 h-4 text-indigo-600 animate-spin" />}
         </div>
 
-        {/* Filters */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
             <input
               type="text"
-              placeholder="Search customerID..."
+              placeholder="Search Customer ID..."
               value={search}
               onChange={(e) => {
                 setSearch(e.target.value);
@@ -134,10 +137,10 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
             }}
             className="rounded-lg border border-slate-300 p-2 bg-white"
           >
-            <option value="all">All Risk Tiers</option>
-            <option value="high">Tier 3: Priority At-Risk (&ge; 45%)</option>
-            <option value="moderate">Tier 2: Moderate (25% – 45%)</option>
-            <option value="low">Tier 1: Low Risk (&lt; 25%)</option>
+            <option value="all">All Risk Levels</option>
+            <option value="high">High Risk (45%+)</option>
+            <option value="moderate">Moderate Risk (25% – 45%)</option>
+            <option value="low">Low Risk (Under 25%)</option>
           </select>
 
           <select
@@ -148,7 +151,7 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
             }}
             className="rounded-lg border border-slate-300 p-2 bg-white"
           >
-            <option value="all">All Contracts</option>
+            <option value="all">All Contract Lengths</option>
             <option value="Month-to-month">Month-to-month</option>
             <option value="One year">One year</option>
             <option value="Two year">Two year</option>
@@ -162,29 +165,28 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
             }}
             className="rounded-lg border border-slate-300 p-2 bg-white"
           >
-            <option value="all">All Deciles (D1 – D10)</option>
-            {Array.from({ length: 10 }, (_, i) => `D${i + 1}`).map((d) => (
+            <option value="all">All Priority Groups</option>
+            {Array.from({ length: 10 }, (_, i) => `D${i + 1}`).map((d, idx) => (
               <option key={d} value={d}>
-                Decile {d}
+                Group {idx + 1} ({idx === 0 ? 'Highest Risk' : `Top ${(idx + 1) * 10}%`})
               </option>
             ))}
           </select>
         </div>
 
-        {/* Table */}
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="bg-slate-900 text-white">
                 <th className="p-3 rounded-tl-lg">Customer ID</th>
-                <th className="p-3">Decile</th>
-                <th className="p-3">Churn Risk</th>
-                <th className="p-3">Tier</th>
+                <th className="p-3">Priority</th>
+                <th className="p-3">Leave Risk</th>
+                <th className="p-3">Status</th>
                 <th className="p-3">Contract</th>
-                <th className="p-3">Tenure</th>
-                <th className="p-3">Monthly</th>
+                <th className="p-3">Stay</th>
+                <th className="p-3">Monthly Bill</th>
                 <th className="p-3">Payment Method</th>
-                <th className="p-3">Observed</th>
+                <th className="p-3">Outcome</th>
                 <th className="p-3 rounded-tr-lg text-right">Action</th>
               </tr>
             </thead>
@@ -192,13 +194,15 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
               {customers.items.map((c) => (
                 <tr key={c.customerID} className="hover:bg-slate-50">
                   <td className="p-3 font-mono font-bold text-slate-900">{c.customerID}</td>
-                  <td className="p-3 font-mono font-semibold text-purple-700">{c.decile}</td>
+                  <td className="p-3 font-mono font-semibold text-purple-700">
+                    Group {c.decile.replace('D', '')}
+                  </td>
                   <td className="p-3 font-mono font-bold text-slate-900">
                     {(c.churn_probability * 100).toFixed(1)}%
                   </td>
                   <td className="p-3">
-                    <span className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold uppercase ${tierPill(c.risk_level)}`}>
-                      {c.risk_level}
+                    <span className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold ${tierPill(c.risk_level)}`}>
+                      {tierText(c.risk_level)}
                     </span>
                   </td>
                   <td className="p-3">{c.Contract}</td>
@@ -207,9 +211,9 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
                   <td className="p-3 text-slate-600">{c.PaymentMethod}</td>
                   <td className="p-3">
                     {c.actual_churn === 1 ? (
-                      <span className="text-rose-600 font-semibold">Churned</span>
+                      <span className="text-rose-600 font-semibold">Cancelled</span>
                     ) : (
-                      <span className="text-slate-500">Retained</span>
+                      <span className="text-slate-500">Active</span>
                     )}
                   </td>
                   <td className="p-3 text-right">
@@ -217,7 +221,7 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
                       onClick={() => onInspectCustomer(c)}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold transition cursor-pointer"
                     >
-                      <Eye className="w-3.5 h-3.5" /> Inspect SHAP
+                      <Eye className="w-3.5 h-3.5" /> Check Drivers
                     </button>
                   </td>
                 </tr>
@@ -226,7 +230,6 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
           </table>
         </div>
 
-        {/* Pagination */}
         <div className="flex items-center justify-between text-xs text-slate-600 pt-2">
           <span>
             Page {customers.page} of {customers.total_pages}
@@ -250,16 +253,15 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
         </div>
       </section>
 
-      {/* Batch CSV Scoring Section */}
       <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
           <div>
             <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
               <FileSpreadsheet className="w-5 h-5 text-indigo-600" />
-              Batch Customer CSV Scoring Pipeline
+              Score a Batch Customer CSV File
             </h2>
             <p className="text-xs text-slate-500">
-              Upload any Telco-formatted CSV file to run automated cleaning, feature engineering, and {activeModel} scoring via <code className="text-indigo-600 font-semibold">POST /api/batch-predict</code>.
+              Upload a CSV list to quickly rank customers by cancellation risk and download the call sheet.
             </p>
           </div>
           <button
@@ -289,7 +291,7 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
 
           <div className="md:col-span-3">
             <label className="text-xs font-semibold text-slate-700 block mb-1.5">
-              Outreach Threshold: <span className="font-mono text-indigo-700">{batchThreshold.toFixed(2)}</span>
+              Flag Above Risk: <span className="font-mono text-indigo-700">{Math.round(batchThreshold * 100)}%</span>
             </label>
             <input
               type="range"
@@ -309,7 +311,7 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
               className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer"
             >
               {batchLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <UploadCloud className="w-4 h-4" />}
-              Score Batch CSV
+              Score Customer List
             </button>
           </div>
         </form>
@@ -324,26 +326,26 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
           <div className="space-y-4 pt-2">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
               <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-                <div className="text-slate-500">Rows Scored</div>
+                <div className="text-slate-500">Customers Scored</div>
                 <div className="text-xl font-bold font-mono text-slate-900 mt-0.5">
                   {batchResult.summary.total_scored}
                 </div>
               </div>
               <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200">
-                <div className="text-rose-700">Flagged for Retention</div>
+                <div className="text-rose-700">Flagged to Contact</div>
                 <div className="text-xl font-bold font-mono text-rose-900 mt-0.5">
                   {batchResult.summary.flagged_count}
                 </div>
               </div>
               <div className="p-3.5 rounded-xl bg-indigo-50 border border-indigo-200">
-                <div className="text-indigo-700">Avg Churn Risk</div>
+                <div className="text-indigo-700">Average Risk</div>
                 <div className="text-xl font-bold font-mono text-indigo-900 mt-0.5">
                   {(batchResult.summary.avg_churn_probability * 100).toFixed(1)}%
                 </div>
               </div>
               <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between">
                 <div>
-                  <div className="text-emerald-700">LTV at Risk</div>
+                  <div className="text-emerald-700">Revenue at Risk</div>
                   <div className="text-lg font-bold font-mono text-emerald-900 mt-0.5">
                     ${Math.round(batchResult.summary.total_expected_ltv_at_risk).toLocaleString()}
                   </div>
@@ -362,13 +364,13 @@ export default function QueueBatchTab({ activeModel, onInspectCustomer }) {
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="bg-slate-100 text-slate-700">
-                    <th className="p-2.5">customerID</th>
+                    <th className="p-2.5">Customer ID</th>
                     <th className="p-2.5">Contract</th>
-                    <th className="p-2.5">Tenure</th>
-                    <th className="p-2.5">Monthly</th>
-                    <th className="p-2.5">Churn Prob</th>
+                    <th className="p-2.5">Stay</th>
+                    <th className="p-2.5">Monthly Bill</th>
+                    <th className="p-2.5">Leave Risk</th>
                     <th className="p-2.5">Risk Tier</th>
-                    <th className="p-2.5">Flagged</th>
+                    <th className="p-2.5">Call Flagged</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
