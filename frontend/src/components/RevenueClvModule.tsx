@@ -57,6 +57,7 @@ export default function RevenueClvModule({
   const forecast = overview.analytics?.six_month_forecast || [];
 
   const upliftOption: EChartsOption = useMemo(() => {
+    const valKey = overview.has_ground_truth ? 'revenue_at_risk' : 'historical_value';
     return {
       tooltip: { trigger: 'axis' },
       grid: { left: 54, right: 20, top: 20, bottom: 52 },
@@ -71,15 +72,15 @@ export default function RevenueClvModule({
       },
       series: [
         {
-          name: `Revenue at Risk (${code})`,
+          name: overview.has_ground_truth ? `Revenue at Risk (${code})` : `Historical Spend (${code})`,
           type: 'bar',
           barWidth: '45%',
-          data: uplift.map((u) => Math.round(u.revenue_at_risk)),
+          data: uplift.map((u) => Math.round(Number(u[valKey] ?? u.revenue_at_risk ?? 0))),
           itemStyle: { color: '#4F46E5', borderRadius: [6, 6, 0, 0] },
         },
       ],
     };
-  }, [uplift, code, formatCompactMoney]);
+  }, [uplift, code, formatCompactMoney, overview.has_ground_truth]);
 
   const forecastOption: EChartsOption = useMemo(() => {
     return {
@@ -160,39 +161,75 @@ export default function RevenueClvModule({
       {/* Financial KPI Strip */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <AnimatedKpi
-          label="24m Portfolio Value"
-          value={Math.round(clv?.total_clv || 0)}
+          label={overview.has_ground_truth ? '24m Portfolio Value' : 'Historical Customer Value'}
+          value={Math.round(
+            overview.has_ground_truth
+              ? clv?.total_clv || 0
+              : clv?.historical_customer_value || 0
+          )}
           format={(v) => formatMoney(Math.round(v))}
-          subtitle={`Avg CLV: ${formatMoney(Math.round(clv?.avg_clv || 0))}`}
-          badgeText="Estimated"
-          badgeTone="indigo"
+          subtitle={
+            overview.has_ground_truth
+              ? `Avg CLV: ${formatMoney(Math.round(clv?.avg_clv || 0))}`
+              : `Actual spend (${clv?.historical_value_column || 'CSV total'})`
+          }
+          badgeText={overview.has_ground_truth ? 'Estimated' : 'Available'}
+          badgeTone={overview.has_ground_truth ? 'indigo' : 'emerald'}
           icon={DollarSign}
         />
         <AnimatedKpi
           label="Revenue at Risk"
-          value={Math.round(clv?.total_revenue_at_risk || 0)}
-          format={(v) => formatMoney(Math.round(v))}
-          subtitle={`${clv?.high_value_at_risk_count || 0} high-value accounts`}
-          badgeText="Exposure"
-          badgeTone="rose"
+          value={overview.has_ground_truth ? Math.round(clv?.total_revenue_at_risk || 0) : 0}
+          format={(v) => (overview.has_ground_truth ? formatMoney(Math.round(v)) : 'Unavailable')}
+          subtitle={
+            overview.has_ground_truth
+              ? `${clv?.high_value_at_risk_count || 0} high-value accounts`
+              : 'Requires churn target label'
+          }
+          badgeText={overview.has_ground_truth ? 'Estimated' : 'Requires Data'}
+          badgeTone={overview.has_ground_truth ? 'rose' : 'slate'}
           icon={Target}
         />
         <AnimatedKpi
           label="Optimal Net Savings"
-          value={Math.round(optimal?.net_savings || 0)}
-          format={(v) => formatMoney(Math.round(v))}
-          subtitle={optimal ? `Optimal cutoff: ${Math.round(optimal.threshold * 100)}%` : 'Simulating...'}
-          badgeText="Simulated"
-          badgeTone="emerald"
+          value={overview.has_ground_truth ? Math.round(optimal?.net_savings || 0) : 0}
+          format={(v) => (overview.has_ground_truth ? formatMoney(Math.round(v)) : 'Unavailable')}
+          subtitle={
+            overview.has_ground_truth
+              ? optimal
+                ? `Optimal cutoff: ${Math.round(optimal.threshold * 100)}%`
+                : 'Simulating...'
+              : 'Requires labeled churn outcomes'
+          }
+          badgeText={overview.has_ground_truth ? 'Simulated' : 'Requires Data'}
+          badgeTone={overview.has_ground_truth ? 'emerald' : 'slate'}
           icon={TrendingUp}
         />
         <AnimatedKpi
           label="T-Learner Uplift Qini"
-          value={upliftEval?.qini_coefficient || 0}
-          format={(v) => v.toFixed(3)}
-          subtitle={upliftEval ? `AUUC: ${upliftEval.auuc.toFixed(3)}` : 'Uplift evaluation'}
-          badgeText={upliftEval?.source_mode === 'observed_column' ? 'Observed' : 'Simulated Benchmark'}
-          badgeTone={upliftEval?.source_mode === 'observed_column' ? 'emerald' : 'amber'}
+          value={upliftEval?.available === false ? 0 : upliftEval?.qini_coefficient || 0}
+          format={(v) => (upliftEval?.available === false ? 'Unavailable' : v.toFixed(3))}
+          subtitle={
+            upliftEval?.available === false
+              ? 'Needs treatment/control labels'
+              : upliftEval
+                ? `AUUC: ${upliftEval.auuc.toFixed(3)}`
+                : 'Uplift evaluation'
+          }
+          badgeText={
+            upliftEval?.available === false
+              ? 'Requires Data'
+              : upliftEval?.source_mode === 'observed_treatment_control'
+                ? 'Observed'
+                : 'Experimental'
+          }
+          badgeTone={
+            upliftEval?.available === false
+              ? 'slate'
+              : upliftEval?.source_mode === 'observed_treatment_control'
+                ? 'emerald'
+                : 'amber'
+          }
           icon={Sliders}
         />
       </section>
@@ -209,22 +246,33 @@ export default function RevenueClvModule({
                 Projected retained revenue and cohort retention trajectory
               </p>
             </div>
-            <StatusIndicator label="Forecast" tone="info" />
+            <StatusIndicator
+              label={forecast.length > 0 ? 'Estimated' : 'Unavailable'}
+              tone={forecast.length > 0 ? 'info' : 'neutral'}
+            />
           </div>
-          <EChartBox option={forecastOption} height={265} />
+          {forecast.length === 0 ? (
+            <div className="h-[265px] flex items-center justify-center text-center px-6 text-xs text-slate-500 dark:text-slate-400 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
+              6-month revenue &amp; retention forecasting requires labeled churn history or recurring subscription cohorts. Heuristic behavioral scores are not extrapolated into revenue forecasts.
+            </div>
+          ) : (
+            <EChartBox option={forecastOption} height={265} />
+          )}
         </InteractiveCard>
 
         <InteractiveCard className="p-5 sm:p-6">
           <div className="flex items-center justify-between mb-3">
             <div>
               <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50">
-                Uplift Actionability Tiers
+                {overview.has_ground_truth ? 'Uplift Actionability Tiers' : 'Value & Engagement Priority Tiers'}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Prioritize persuadable accounts and avoid wasted incentives
+                {overview.has_ground_truth
+                  ? 'Prioritize persuadable accounts and avoid wasted incentives'
+                  : 'Customer counts grouped by historical spend and engagement recency (heuristic)'}
               </p>
             </div>
-            <StatusIndicator label="Decision Intel" tone="neutral" />
+            <StatusIndicator label={overview.has_ground_truth ? 'Estimated' : 'Heuristic'} tone="neutral" />
           </div>
           <EChartBox option={upliftOption} height={265} />
         </InteractiveCard>
@@ -236,21 +284,30 @@ export default function RevenueClvModule({
           <div>
             <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50 flex items-center gap-2">
               Retention Budget &amp; Cutoff Planner
-              {loading && <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" />}
+              {overview.has_ground_truth && loading && <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" />}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Tune outreach costs, recovery assumptions, and team capacity to maximize net saved revenue
+              {overview.has_ground_truth
+                ? 'Tune outreach costs, recovery assumptions, and team capacity to maximize net saved revenue'
+                : 'Available when a labeled churn target column is present in the uploaded dataset'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setParams(DEFAULT_ECON)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" /> Reset Defaults
-          </button>
+          {overview.has_ground_truth && (
+            <button
+              type="button"
+              onClick={() => setParams(DEFAULT_ECON)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> Reset Defaults
+            </button>
+          )}
         </div>
 
+        {!overview.has_ground_truth ? (
+          <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+            The Retention Budget &amp; Cutoff Planner requires verified churn probabilities evaluated on a labeled holdout set. Upload a dataset containing a historical churn/retention column to unlock simulated ROI optimization.
+          </div>
+        ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
           <div className="lg:col-span-5 space-y-3.5 text-xs">
             {[
@@ -301,6 +358,7 @@ export default function RevenueClvModule({
             <EChartBox option={frontierOption} height={270} />
           </div>
         </div>
+        )}
       </InteractiveCard>
     </div>
   );

@@ -12,17 +12,60 @@ import { useCurrency } from './ui/CurrencyContext';
 import { api } from '@/lib/api';
 import type { CampaignItem } from '@/lib/types';
 
-export default function CampaignsModule({ segments }: { segments: string[] }) {
+const OFFER_PRESETS: Record<string, string[]> = {
+  'E-commerce': [
+    'Purchase Win-Back Voucher',
+    'Cart Recovery Free Shipping',
+    'VIP Loyalty Reward',
+    'New Collection Early Access',
+    'Repeat-Purchase Bundle Incentive',
+  ],
+  EdTech: [
+    'Course Completion Incentive',
+    '1-on-1 Mentor Check-In',
+    'Flexible Study Pause Option',
+    'Certification Voucher',
+  ],
+  Banking: [
+    'Relationship Manager Portfolio Review',
+    'Loyalty Fee Waiver Benefit',
+    'Cashback Tier Upgrade Offer',
+  ],
+  SaaS: [
+    'Customer Success Adoption Review',
+    'Annual Seat-Lock Discount',
+    'Priority Onboarding Session',
+  ],
+  Telecom: [
+    '15% Annual Plan Upgrade Discount',
+    'Autopay Loyalty Credit',
+    '3-Month Priority Support Trial',
+  ],
+};
+
+export default function CampaignsModule({
+  segments,
+  industry = 'Unknown',
+}: {
+  segments: string[];
+  industry?: string;
+}) {
   const { runProcess } = useProcessing();
   const { notify } = useToast();
   const { symbol, formatMoney } = useCurrency();
   const [campaigns, setCampaigns] = useState<CampaignItem[]>([]);
   const [loading, setLoading] = useState(true);
 
+  const presets = OFFER_PRESETS[industry] || OFFER_PRESETS['E-commerce'];
   const [name, setName] = useState('');
   const [targetSegment, setTargetSegment] = useState('All High Risk');
-  const [offerType, setOfferType] = useState('15% Annual Plan Upgrade Discount');
+  const [offerType, setOfferType] = useState(presets[0]);
   const [budget, setBudget] = useState(2500);
+
+  useEffect(() => {
+    setOfferType((prev) => (presets.includes(prev) ? prev : presets[0]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [industry]);
 
   const loadCampaigns = async () => {
     setLoading(true);
@@ -175,9 +218,25 @@ export default function CampaignsModule({ segments }: { segments: string[] }) {
             </div>
 
             <div>
-              <label className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">
-                Offer Incentive
+              <label className="font-semibold text-slate-700 dark:text-slate-300 block mb-1.5">
+                Offer Incentive ({industry} Templates)
               </label>
+              <div className="flex flex-wrap gap-1.5 mb-2">
+                {presets.map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => setOfferType(p)}
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition cursor-pointer ${
+                      offerType === p
+                        ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-400 text-indigo-700 dark:text-indigo-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:border-slate-400'
+                    }`}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
               <input
                 type="text"
                 required

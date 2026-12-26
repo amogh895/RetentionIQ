@@ -156,14 +156,14 @@ export default function CustomerIntelligenceModule({
     dynamicCols.push(
       {
         accessorKey: 'churn_probability',
-        header: hasGroundTruth ? 'Leave Risk' : 'Behavioral Risk',
+        header: hasGroundTruth ? 'Leave Risk' : 'Behavioral Index',
         cell: (info) => {
           const v = Number(info.getValue()) * 100;
-          const bar = v >= 45 ? 'bg-rose-500' : v >= 25 ? 'bg-amber-500' : 'bg-emerald-500';
+          const bar = v >= 65 ? 'bg-rose-500' : v >= 40 ? 'bg-amber-500' : 'bg-emerald-500';
           const text =
-            v >= 45
+            v >= 65
               ? 'text-rose-700 dark:text-rose-400'
-              : v >= 25
+              : v >= 40
                 ? 'text-amber-700 dark:text-amber-400'
                 : 'text-emerald-700 dark:text-emerald-400';
           return (
@@ -171,7 +171,9 @@ export default function CustomerIntelligenceModule({
               <div className="w-14 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                 <div className={`h-full rounded-full ${bar}`} style={{ width: `${Math.min(100, v)}%` }} />
               </div>
-              <span className={`font-mono font-bold text-xs ${text}`}>{v.toFixed(1)}%</span>
+              <span className={`font-mono font-bold text-xs ${text}`}>
+                {hasGroundTruth ? `${v.toFixed(1)}%` : `${v.toFixed(0)}/100`}
+              </span>
             </div>
           );
         },
@@ -186,8 +188,8 @@ export default function CustomerIntelligenceModule({
         ),
       },
       {
-        accessorKey: 'revenue_at_risk',
-        header: 'Revenue Exposure',
+        accessorKey: hasGroundTruth ? 'revenue_at_risk' : 'estimated_clv',
+        header: hasGroundTruth ? 'Revenue Exposure' : 'Historical Spend',
         cell: (info) => (
           <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
             {formatMoney(Number(info.getValue()))}

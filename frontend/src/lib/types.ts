@@ -23,8 +23,10 @@ export interface SegmentSummary {
   customers: number;
   avg_churn_risk_pct: number;
   avg_monthly_bill: number;
+  avg_total_spend?: number;
   avg_tenure_months: number;
   total_revenue_at_risk: number;
+  total_historical_spend?: number;
   anomaly_count: number;
 }
 
@@ -41,6 +43,7 @@ export interface UpliftSummaryItem {
   tier: string;
   customers: number;
   revenue_at_risk: number;
+  historical_value?: number;
   avg_clv: number;
 }
 
@@ -107,7 +110,14 @@ export interface DatasetProfile {
 export interface DynamicDriverGroup {
   column: string;
   label: string;
-  items: Array<{ name: string; count: number; churn_rate: number }>;
+  items: Array<{
+    name: string;
+    count: number;
+    share_pct?: number;
+    churn_rate: number;
+    behavioral_index_pct?: number;
+    avg_spend?: number;
+  }>;
 }
 
 export interface OverviewResponse {
@@ -137,13 +147,19 @@ export interface OverviewResponse {
       avg_anomaly_churn_pct: number;
     };
     clv_summary: {
+      has_ground_truth?: boolean;
+      historical_customer_value?: number;
+      historical_value_column?: string | null;
       total_clv: number;
       total_revenue_at_risk: number;
       avg_clv: number;
       high_value_at_risk_count: number;
+      methodology?: string;
     };
     uplift_summary: UpliftSummaryItem[];
     uplift_model_eval?: {
+      available?: boolean;
+      reason?: string;
       source_mode: string;
       qini_coefficient: number;
       auuc: number;
@@ -196,10 +212,10 @@ export interface OverviewResponse {
   default_simulation: SimulationResponse;
   global_importance: Record<string, Array<{ feature: string; label: string; importance: number }>>;
   segment_drivers: {
-    contract: Array<{ name: string; count: number; churn_rate: number }>;
-    payment: Array<{ name: string; count: number; churn_rate: number }>;
-    internet: Array<{ name: string; count: number; churn_rate: number }>;
-    security: Array<{ name: string; count: number; churn_rate: number }>;
+    contract: Array<{ name: string; count: number; churn_rate: number; share_pct?: number; avg_spend?: number }>;
+    payment: Array<{ name: string; count: number; churn_rate: number; share_pct?: number; avg_spend?: number }>;
+    internet: Array<{ name: string; count: number; churn_rate: number; share_pct?: number; avg_spend?: number }>;
+    security: Array<{ name: string; count: number; churn_rate: number; share_pct?: number; avg_spend?: number }>;
   };
   tier_counts: { low: number; moderate: number; high: number };
 }

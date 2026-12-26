@@ -42,6 +42,7 @@ class RetentionAgentState(TypedDict, total=False):
     industry: str
     currency_symbol: str
     churn_probability: float
+    has_ground_truth: bool
     estimated_clv: float
     revenue_at_risk: float
     segment_name: str
@@ -75,18 +76,35 @@ def _supervisor_node(state: RetentionAgentState) -> RetentionAgentState:
 
 def _risk_analysis_node(state: RetentionAgentState) -> RetentionAgentState:
     prob_pct = round(state["churn_probability"] * 100.0, 1)
+    has_gt = bool(state.get("has_ground_truth", True))
     sym = state.get("currency_symbol", "$")
     safe_drivers = [sanitize_untrusted_text(d, 80) for d in state.get("top_drivers", [])[:3]]
     drivers_text = ", ".join(safe_drivers) or "Observed behavioral and engagement signals"
     seg = sanitize_untrusted_text(state.get("segment_name", "At-Risk Account"), 80)
     anomaly_note = " Behavioral anomaly detected compared to peer accounts." if state.get("is_anomaly", 0) == 1 else ""
-    summary = (
-        f"Customer {state['customer_id']} in segment '{seg}' carries a {prob_pct}% "
-        f"risk score with {sym}{state['revenue_at_risk']:,.0f} in expected revenue exposure "
-        f"(estimated CLV: {sym}{state['estimated_clv']:,.0f}). Primary drivers: {drivers_text}.{anomaly_note}"
-    )
+    if has_gt:
+        summary = (
+            f"Customer {state['customer_id']} in segment '{seg}' carries a {prob_pct}% "
+            f"risk score with {sym}{state['revenue_at_risk']:,.0f} in expected revenue exposure "
+            f"(estimated CLV: {sym}{state['estimated_clv']:,.0f}). Primary drivers: {drivers_text}.{anomaly_note}"
+        )
+    else:
+        raw = state.get("raw_attributes") or {}
+        spend_raw = raw.get("total_spend_inr", raw.get("total_spend", state.get("estimated_clv", 0)))
+        try:
+            spend_val = float(re.sub(r"[^0-9.\-]", "", str(spend_raw or 0)) or 0.0)
+        except Exception:
+            spend_val = float(state.get("estimated_clv", 0.0) or 0.0)
+        days_idle = raw.get("days_since_last_purchase")
+        rec_note = f" Last purchase: {int(float(days_idle))} days ago." if days_idle is not None else ""
+        summary = (
+            f"Customer {state['customer_id']} in segment '{seg}' has a Behavioral Priority Index of {prob_pct}/100 "
+            f"(heuristic engagement indicator, not a trained churn probability). "
+            f"Historical spend: {sym}{spend_val:,.0f}.{rec_note} "
+            f"Grounded attributes: {drivers_text}.{anomaly_note}"
+        )
     trace = list(state.get("agent_trace", []))
-    trace.append("Risk Analysis Agent: Synthesized risk score, anomaly signal, CLV exposure, and grounded drivers.")
+    trace.append("Risk Analysis Agent: Synthesized grounded customer profile, anomaly signal, and available metrics.")
     return {"risk_summary": summary, "agent_trace": trace}
 
 
@@ -131,7 +149,10 @@ def _retention_strategy_node(state: RetentionAgentState) -> RetentionAgentState:
     if not actions:
         actions.append("Schedule proactive Customer Success outreach with tailored loyalty incentive")
 
-    urgency = "Immediate Outreach (Within 24h)" if prob >= 0.45 else "Automated Nurture Campaign"
+    if has_ground_truth := bool(state.get("has_ground_truth", True)):
+        urgency = "Immediate Outreach (Within 24h)" if prob >= 0.45 else "Automated Nurture Campaign"
+    else:
+        urgency = "High Priority Review" if prob >= 0.70 else "Standard Engagement Outreach"
     strategy = f"{urgency}: " + "; ".join(actions) + "."
 
     trace = list(state.get("agent_trace", []))
@@ -196,8 +217,10 @@ def _workflow_prep_node(state: RetentionAgentState) -> RetentionAgentState:
         "dataset_id": state.get("dataset_id", ""),
         "industry": state.get("industry", "Unknown"),
         "customer_id": state["customer_id"],
-        "churn_probability": round(state["churn_probability"], 4),
-        "revenue_at_risk": round(state["revenue_at_risk"], 2),
+        "score_type": "ml_churn_probability" if state.get("has_ground_truth", True) else "behavioral_priority_index_heuristic",
+        "churn_probability": round(state["churn_probability"], 4) if state.get("has_ground_truth", True) else None,
+        "behavioral_priority_index": round(state["churn_probability"] * 100.0, 1) if not state.get("has_ground_truth", True) else None,
+        "revenue_at_risk": round(state["revenue_at_risk"], 2) if state.get("has_ground_truth", True) else None,
         "currency": state.get("currency_symbol", "$"),
         "segment": sanitize_untrusted_text(state.get("segment_name", ""), 80),
         "strategy": state.get("recommended_strategy", ""),
@@ -242,6 +265,7 @@ def run_retention_agent_workflow(
     max_retries: int = 2,
     dataset_id: str = "",
     currency_symbol: str = "$",
+    has_ground_truth: bool = True,
 ) -> Dict[str, Any]:
     """Execute the LangGraph multi-agent pipeline with retry policy and structured output validation."""
     raw_attrs = customer_record.get("raw_attributes") or customer_record
@@ -253,6 +277,7 @@ def run_retention_agent_workflow(
         "industry": industry,
         "currency_symbol": currency_symbol,
         "churn_probability": float(customer_record.get("churn_probability", 0.0)),
+        "has_ground_truth": bool(has_ground_truth),
         "estimated_clv": float(customer_record.get("estimated_clv", 0.0)),
         "revenue_at_risk": float(customer_record.get("revenue_at_risk", 0.0)),
         "segment_name": str(customer_record.get("segment_name", "At-Risk Account")),

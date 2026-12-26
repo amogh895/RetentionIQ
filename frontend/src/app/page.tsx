@@ -354,7 +354,9 @@ function RetentionIQWorkspace() {
               {activeTab === 'revenue' && (
                 <RevenueClvModule overview={overview} activeModel={activeModel} />
               )}
-              {activeTab === 'campaigns' && <CampaignsModule segments={segmentNames} />}
+              {activeTab === 'campaigns' && (
+                <CampaignsModule segments={segmentNames} industry={overview.industry} />
+              )}
               {activeTab === 'automation' && <AiAutomationModule userRole={user.role} />}
               {activeTab === 'data' && (
                 <DataSourcesModule

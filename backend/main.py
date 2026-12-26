@@ -183,6 +183,7 @@ def _seed_initial_records() -> None:
                         org_id=1,
                         dataset_id=(engine.bundle.get("dataset_profile") or {}).get("dataset_id", ""),
                         currency_symbol=(engine.bundle.get("currency") or {}).get("symbol", "$"),
+                        has_ground_truth=bool(engine.bundle.get("has_ground_truth", True)),
                     )
                     db.add(
                         WorkflowApproval(
@@ -971,6 +972,7 @@ def generate_workflow_for_customer(
         org_id=ctx.org_id,
         dataset_id=dataset_id,
         currency_symbol=currency_sym,
+        has_ground_truth=bool(engine.bundle.get("has_ground_truth", True)),
     )
 
     wf = WorkflowApproval(

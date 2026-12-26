@@ -171,11 +171,15 @@ export default function RetentionAnalyticsModule({ overview }: { overview: Overv
                   style={{ backgroundColor: SEGMENT_COLORS[seg.segment] || '#6366F1' }}
                 />
                 <StatusIndicator
-                  label={`${seg.avg_churn_risk_pct.toFixed(1)}% Churn`}
+                  label={
+                    overview.has_ground_truth
+                      ? `${seg.avg_churn_risk_pct.toFixed(1)}% Churn`
+                      : `Index ${seg.avg_churn_risk_pct.toFixed(0)}/100`
+                  }
                   tone={
-                    seg.avg_churn_risk_pct >= 35
+                    seg.avg_churn_risk_pct >= 65
                       ? 'critical'
-                      : seg.avg_churn_risk_pct >= 20
+                      : seg.avg_churn_risk_pct >= 40
                         ? 'warning'
                         : 'success'
                   }
@@ -186,7 +190,11 @@ export default function RetentionAnalyticsModule({ overview }: { overview: Overv
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 flex justify-between font-mono">
                 <span>{seg.customers.toLocaleString()} accts</span>
-                <span>{formatMoney(seg.avg_monthly_bill)}/mo</span>
+                <span>
+                  {overview.has_ground_truth
+                    ? `${formatMoney(seg.avg_monthly_bill)}/mo`
+                    : formatMoney(Math.round(seg.avg_total_spend || seg.avg_monthly_bill))}
+                </span>
               </div>
             </InteractiveCard>
           );
@@ -241,10 +249,12 @@ export default function RetentionAnalyticsModule({ overview }: { overview: Overv
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
           <div>
             <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50">
-              Category Churn Breakdown
+              Customer Attribute Distribution &amp; Behaviour Analysis
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Explore churn concentration across customer attributes
+              {overview.has_ground_truth
+                ? 'Churn concentration and share of customers across attributes'
+                : 'Share of customers (totals ~100%) and average historical spend per attribute'}
             </p>
           </div>
           <div className="flex flex-wrap gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl">
@@ -273,29 +283,43 @@ export default function RetentionAnalyticsModule({ overview }: { overview: Overv
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-          {activeDrivers.map((d) => (
-            <div
-              key={d.name}
-              className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 bg-slate-50/70 dark:bg-slate-950/40"
-            >
-              <div className="flex justify-between items-center text-xs font-semibold">
-                <span className="text-slate-800 dark:text-slate-200">{d.name}</span>
-                <span className="font-mono text-rose-600 dark:text-rose-400">
-                  {(d.churn_rate * 100).toFixed(1)}%
-                </span>
+          {activeDrivers.map((d) => {
+            const pct = overview.has_ground_truth
+              ? (d.churn_rate > 1 ? d.churn_rate : d.churn_rate * 100)
+              : (d.share_pct ?? 0);
+            return (
+              <div
+                key={d.name}
+                className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 bg-slate-50/70 dark:bg-slate-950/40"
+              >
+                <div className="flex justify-between items-center text-xs font-semibold">
+                  <span className="text-slate-800 dark:text-slate-200">{d.name}</span>
+                  <span
+                    className={`font-mono ${
+                      overview.has_ground_truth
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-indigo-600 dark:text-indigo-400'
+                    }`}
+                  >
+                    {pct.toFixed(1)}%{overview.has_ground_truth ? '' : ' share'}
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 mt-2 overflow-hidden">
+                  <motion.div
+                    initial={{ width: 0 }}
+                    animate={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
+                    className="h-full rounded-full bg-indigo-600"
+                  />
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 flex justify-between gap-2">
+                  <span>{d.count.toLocaleString()} accounts</span>
+                  {!overview.has_ground_truth && (d.avg_spend ?? 0) > 0 && (
+                    <span className="font-mono">Avg {formatMoney(Math.round(d.avg_spend || 0))}</span>
+                  )}
+                </div>
               </div>
-              <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 mt-2 overflow-hidden">
-                <motion.div
-                  initial={{ width: 0 }}
-                  animate={{ width: `${Math.min(100, d.churn_rate * 100)}%` }}
-                  className="h-full rounded-full bg-indigo-600"
-                />
-              </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
-                {d.count.toLocaleString()} accounts
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </InteractiveCard>
     </div>

@@ -195,6 +195,7 @@ def compute_unsupervised_and_clv(
     X_trans: np.ndarray,
     proba: np.ndarray,
     is_custom: bool = False,
+    has_ground_truth: bool = True,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """Run K-Means clustering + quality metrics, PCA, Isolation Forest + PyTorch Autoencoder, Survival, CLV & Uplift."""
     work = df.copy().reset_index(drop=True)
@@ -246,29 +247,55 @@ def compute_unsupervised_and_clv(
     anom_risk = float(work.loc[anom_mask, "active_prob"].mean()) * 100.0 if anom_mask.any() else 0.0
     norm_risk = float(work.loc[~anom_mask, "active_prob"].mean()) * 100.0 if (~anom_mask).any() else 0.0
 
-    # 24-month CLV & Revenue at Risk (only when monetary columns exist)
-    if "Contract" in work.columns:
-        contract_horizon = np.where(
-            work["Contract"] == "Two year",
-            24.0,
-            np.where(work["Contract"] == "One year", 16.0, 12.0),
-        )
+    # Detect historical total spend column (if present in uploaded data)
+    hist_spend_col = next(
+        (c for c in ["TotalCharges", "total_spend_inr", "total_spend", "lifetime_spend", "total_revenue"] if c in work.columns),
+        None,
+    )
+    if hist_spend_col:
+        hist_spend_series = pd.to_numeric(work[hist_spend_col], errors="coerce").fillna(0.0)
+        historical_total_value = float(hist_spend_series.sum())
     else:
-        contract_horizon = np.full(len(work), 12.0)
+        hist_spend_series = pd.Series(np.zeros(len(work), dtype=float), index=work.index)
+        historical_total_value = 0.0
 
-    if "MonthlyCharges" in work.columns:
-        expected_retained_months = contract_horizon * (1.0 - 0.65 * work["active_prob"])
-        work["estimated_clv"] = np.round(work["MonthlyCharges"].astype(float) * expected_retained_months, 2)
-        work["revenue_at_risk"] = np.round(work["estimated_clv"] * work["active_prob"], 2)
+    # 24-month CLV & Revenue at Risk (only predictive when labeled churn ground truth exists)
+    if has_ground_truth:
+        if "Contract" in work.columns:
+            contract_horizon = np.where(
+                work["Contract"] == "Two year",
+                24.0,
+                np.where(work["Contract"] == "One year", 16.0, 12.0),
+            )
+        else:
+            contract_horizon = np.full(len(work), 12.0)
+
+        if "MonthlyCharges" in work.columns:
+            expected_retained_months = contract_horizon * (1.0 - 0.65 * work["active_prob"])
+            work["estimated_clv"] = np.round(work["MonthlyCharges"].astype(float) * expected_retained_months, 2)
+            work["revenue_at_risk"] = np.round(work["estimated_clv"] * work["active_prob"], 2)
+        else:
+            work["estimated_clv"] = 0.0
+            work["revenue_at_risk"] = 0.0
     else:
-        work["estimated_clv"] = 0.0
+        # Unlabeled dataset: never disguise heuristic behavioral scores as predictive 24m CLV or Revenue at Risk.
+        work["estimated_clv"] = np.round(hist_spend_series, 2)
         work["revenue_at_risk"] = 0.0
 
     # Heuristic Actionability Tiers (explicitly labeled heuristic)
     median_clv = float(work["estimated_clv"].median())
     uplift_labels: List[str] = []
     for p, clv in zip(work["active_prob"], work["estimated_clv"]):
-        if p < 0.25:
+        if not has_ground_truth:
+            if p >= 0.72 and clv >= median_clv:
+                uplift_labels.append("Priority Win-Back (High Value)")
+            elif p >= 0.45 and clv >= median_clv:
+                uplift_labels.append("Engagement Nurture (High Value)")
+            elif p < 0.30:
+                uplift_labels.append("Active Loyal Segment")
+            else:
+                uplift_labels.append("Standard Retention Watch")
+        elif p < 0.25:
             uplift_labels.append("Organic Loyal (No Offer Needed)")
         elif p >= 0.72 and clv >= median_clv:
             uplift_labels.append("Urgent VIP Save")
@@ -278,23 +305,39 @@ def compute_unsupervised_and_clv(
             uplift_labels.append("Automated Digital Nudge")
     work["uplift_tier"] = uplift_labels
 
-    # Genuine T-Learner Uplift Evaluation (Qini / AUUC)
-    uplift_eval = compute_genuine_uplift_evaluation(work, X_trans, proba)
+    # Genuine T-Learner Uplift Evaluation (ONLY when labeled outcomes exist)
+    if has_ground_truth:
+        uplift_eval = compute_genuine_uplift_evaluation(work, X_trans, proba)
+    else:
+        uplift_eval = {
+            "available": False,
+            "source_mode": "unavailable_requires_labels",
+            "reason": "Genuine uplift evaluation (Qini/AUUC) requires observed treatment/control outcomes or a labeled churn target.",
+            "qini_coefficient": 0.0,
+            "auuc": 0.0,
+            "uplift_curve": [],
+        }
 
     seg_summary = []
     for seg_name, grp in work.groupby("segment_name"):
+        seg_avg_spend = float(hist_spend_series.loc[grp.index].mean()) if hist_spend_col else 0.0
         seg_summary.append(
             {
                 "segment": seg_name,
                 "customers": int(len(grp)),
                 "avg_churn_risk_pct": round(float(grp["active_prob"].mean()) * 100.0, 1),
                 "avg_monthly_bill": round(float(grp["MonthlyCharges"].mean()), 2) if "MonthlyCharges" in grp.columns else 0.0,
+                "avg_total_spend": round(seg_avg_spend, 2),
                 "avg_tenure_months": round(float(grp["tenure"].mean()), 1) if "tenure" in grp.columns else 0.0,
                 "total_revenue_at_risk": round(float(grp["revenue_at_risk"].sum()), 2),
+                "total_historical_spend": round(float(hist_spend_series.loc[grp.index].sum()), 2),
                 "anomaly_count": int(grp["is_anomaly"].sum()),
             }
         )
-    seg_summary.sort(key=lambda x: x["total_revenue_at_risk"], reverse=True)
+    seg_summary.sort(
+        key=lambda x: x["total_revenue_at_risk"] if has_ground_truth else x["total_historical_spend"],
+        reverse=True,
+    )
 
     sample_n = min(240, len(work))
     sample_df = work.sample(n=sample_n, random_state=42)
@@ -317,12 +360,17 @@ def compute_unsupervised_and_clv(
                 "tier": u_name,
                 "customers": int(len(grp)),
                 "revenue_at_risk": round(float(grp["revenue_at_risk"].sum()), 2),
+                "historical_value": round(float(hist_spend_series.loc[grp.index].sum()), 2),
                 "avg_clv": round(float(grp["estimated_clv"].mean()), 2),
             }
         )
 
     survival = compute_kaplan_meier_survival(work)
-    cohort_and_forecast = compute_cohort_and_forecast(work, survival)
+    cohort_and_forecast = (
+        compute_cohort_and_forecast(work, survival)
+        if has_ground_truth
+        else {"cohorts": [], "six_month_forecast": []}
+    )
 
     analytics_payload = {
         "segments": seg_summary,
@@ -339,13 +387,20 @@ def compute_unsupervised_and_clv(
             "normal_avg_churn_pct": round(norm_risk, 1),
         },
         "clv_summary": {
-            "total_clv": round(float(work["estimated_clv"].sum()), 2),
-            "total_revenue_at_risk": round(float(work["revenue_at_risk"].sum()), 2),
-            "avg_clv": round(float(work["estimated_clv"].mean()), 2),
+            "has_ground_truth": has_ground_truth,
+            "historical_customer_value": round(historical_total_value, 2),
+            "historical_value_column": hist_spend_col,
+            "total_clv": round(float(work["estimated_clv"].sum()), 2) if has_ground_truth else 0.0,
+            "total_revenue_at_risk": round(float(work["revenue_at_risk"].sum()), 2) if has_ground_truth else 0.0,
+            "avg_clv": round(float(work["estimated_clv"].mean()), 2) if has_ground_truth else round(float(hist_spend_series.mean()), 2),
             "high_value_at_risk_count": int(
                 ((work["active_prob"] >= 0.45) & (work["estimated_clv"] >= median_clv)).sum()
             ),
-            "methodology": "24-month contract-horizon heuristic CLV (modeled separately from churn probability)",
+            "methodology": (
+                "24-month contract-horizon heuristic CLV (modeled separately from churn probability)"
+                if has_ground_truth
+                else f"Historical spend summed directly from '{hist_spend_col or 'uploaded data'}'; predictive CLV & revenue-at-risk require a labeled churn target."
+            ),
         },
         "uplift_summary": uplift_summary,
         "uplift_model_eval": uplift_eval,

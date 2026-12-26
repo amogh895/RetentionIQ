@@ -16,3 +16,5 @@ psycopg2-binary>=2.9.9
 langgraph>=0.2.0
 mlflow>=2.15.0
 python-multipart>=0.0.9
+bcrypt>=4.1.0
+PyJWT>=2.8.0

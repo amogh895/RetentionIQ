@@ -741,11 +741,31 @@ class RetentionIQEngine:
             best_model = max(test_eval.keys(), key=lambda k: (test_eval[k]["roc_auc"], -test_eval[k]["brier_score"]))
             work["pred_proba"] = work[f"prob_{best_model}"]
         else:
+            # Smooth, documented multi-factor Behavioral Priority Index (Heuristic — NOT an ML churn probability).
+            # Uses percentile ranks so values vary smoothly across customers without clamping top tails at 95%.
+            index_parts: List[Tuple[float, np.ndarray]] = []
             rec_col = mapping.get("recency_days", {}).get("source_column")
             if rec_col and rec_col in work.columns:
-                rec_vals = pd.to_numeric(work[rec_col], errors="coerce").fillna(0.0)
-                max_rec = max(float(rec_vals.quantile(0.95)), 1.0)
-                behav_score = np.clip(rec_vals / max_rec, 0.05, 0.95).to_numpy(dtype=float)
+                r_s = pd.to_numeric(work[rec_col], errors="coerce")
+                r_rank = r_s.fillna(r_s.median() if r_s.notna().any() else 0.0).rank(pct=True).to_numpy(dtype=float)
+                index_parts.append((0.40, r_rank))
+
+            for cand_col, weight, invert in [
+                ("cart_abandonment_rate", 0.20, False),
+                ("product_return_rate", 0.15, False),
+                ("support_tickets_last_90d", 0.10, False),
+                ("email_engagement_rate", 0.15, True),
+                ("website_visits_last_30d", 0.10, True),
+            ]:
+                if cand_col in work.columns:
+                    c_s = pd.to_numeric(work[cand_col], errors="coerce")
+                    c_rank = c_s.fillna(c_s.median() if c_s.notna().any() else 0.0).rank(pct=True).to_numpy(dtype=float)
+                    index_parts.append((weight, (1.0 - c_rank) if invert else c_rank))
+
+            if index_parts:
+                w_sum = sum(w for w, _ in index_parts)
+                raw_idx = sum(w * arr for w, arr in index_parts) / max(w_sum, 1e-9)
+                behav_score = 0.05 + 0.87 * raw_idx  # Smoothly scaled into [0.05, 0.92]
             else:
                 behav_score = np.full(len(work), 0.25, dtype=float)
             work["pred_proba"] = np.round(behav_score, 4)
@@ -756,6 +776,7 @@ class RetentionIQEngine:
             X_trans,
             work["pred_proba"].to_numpy(dtype=float),
             is_custom=True,
+            has_ground_truth=has_target,
         )
         scored_df = scored_df.sort_values("pred_proba", ascending=False).reset_index(drop=True)
         n_deciles = min(10, max(1, len(scored_df)))
@@ -1207,6 +1228,11 @@ class RetentionIQEngine:
             global_importance[name] = grouped[:10]
 
         metric_col = "churn_label" if has_gt else (f"prob_{best_model}" if f"prob_{best_model}" in holdout_df.columns else "pred_proba")
+        spend_col = next(
+            (c for c in ["TotalCharges", "total_spend_inr", "total_spend", "lifetime_spend", "total_revenue"] if c in holdout_df.columns),
+            None,
+        )
+        total_holdout_n = max(1, len(holdout_df))
 
         def _segment_rates(col: str) -> List[Dict[str, Any]]:
             if col not in holdout_df.columns:
@@ -1216,14 +1242,26 @@ class RetentionIQEngine:
                 .agg(["count", "mean"])
                 .reset_index()
             )
-            return [
-                {
-                    "name": str(r[col]),
-                    "count": int(r["count"]),
-                    "churn_rate": round(float(r["mean"]) * 100.0, 1),
-                }
-                for _, r in grp.sort_values("mean", ascending=False).head(12).iterrows()
-            ]
+            if spend_col:
+                spend_means = holdout_df.groupby(col, observed=False)[spend_col].mean()
+            else:
+                spend_means = None
+            sort_col = "mean" if has_gt else "count"
+            rows_out: List[Dict[str, Any]] = []
+            for _, r in grp.sort_values(sort_col, ascending=False).head(12).iterrows():
+                cat_val = r[col]
+                cnt = int(r["count"])
+                rows_out.append(
+                    {
+                        "name": str(cat_val),
+                        "count": cnt,
+                        "share_pct": round(cnt / total_holdout_n * 100.0, 1),
+                        "churn_rate": round(float(r["mean"]) * 100.0, 1) if has_gt else 0.0,
+                        "behavioral_index_pct": round(float(r["mean"]) * 100.0, 1),
+                        "avg_spend": round(float(spend_means.get(cat_val, 0.0)), 2) if spend_means is not None else 0.0,
+                    }
+                )
+            return rows_out
 
         if "security_services_count" in holdout_df.columns:
             sec_bucket = holdout_df["security_services_count"].clip(upper=3).astype(str).replace({"3": "3+"})

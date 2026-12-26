@@ -80,23 +80,35 @@ export default function BusinessOverviewModule({ overview, activeModel, onNaviga
       {/* Animated KPI Strip */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         <AnimatedKpi
-          label={has_ground_truth ? 'Customers Leaving' : 'Predicted Risk Rate'}
-          value={baseline_churn_rate * 100}
-          format={(v) => `${v.toFixed(1)}%`}
-          subtitle={`${total_churners.toLocaleString()} of ${sample_size_total.toLocaleString()} accounts`}
-          badgeText={has_ground_truth ? 'Observed' : 'Scored'}
-          badgeTone="amber"
+          label={has_ground_truth ? 'Customers Leaving' : 'Customer Base'}
+          value={has_ground_truth ? baseline_churn_rate * 100 : sample_size_total}
+          format={(v) => (has_ground_truth ? `${v.toFixed(1)}%` : `${Math.round(v).toLocaleString()}`)}
+          subtitle={
+            has_ground_truth
+              ? `${total_churners.toLocaleString()} of ${sample_size_total.toLocaleString()} accounts`
+              : 'Uploaded customer records'
+          }
+          badgeText={has_ground_truth ? 'Observed' : 'Available'}
+          badgeTone={has_ground_truth ? 'amber' : 'emerald'}
           icon={Activity}
           onClick={() => onNavigate('customers')}
         />
 
         <AnimatedKpi
-          label="Revenue at Risk"
-          value={Math.round(clv?.total_revenue_at_risk || 0)}
+          label={has_ground_truth ? 'Revenue at Risk' : 'Historical Spend'}
+          value={Math.round(
+            has_ground_truth
+              ? clv?.total_revenue_at_risk || 0
+              : clv?.historical_customer_value || 0
+          )}
           format={(v) => formatMoney(Math.round(v))}
-          subtitle={`${clv?.high_value_at_risk_count || 0} high-value accounts`}
-          badgeText="24m Exposure"
-          badgeTone="rose"
+          subtitle={
+            has_ground_truth
+              ? `${clv?.high_value_at_risk_count || 0} high-value accounts`
+              : `Avg: ${formatMoney(Math.round(clv?.avg_clv || 0))} / customer`
+          }
+          badgeText={has_ground_truth ? '24m Exposure' : 'Actual Spend'}
+          badgeTone={has_ground_truth ? 'rose' : 'indigo'}
           icon={DollarSign}
           onClick={() => onNavigate('revenue')}
         />
@@ -105,7 +117,7 @@ export default function BusinessOverviewModule({ overview, activeModel, onNaviga
           label={has_ground_truth ? 'Model Accuracy' : 'Analysis Mode'}
           value={has_ground_truth ? best_model_accuracy_pct : analytics?.segments?.length || 0}
           format={(v) => (has_ground_truth ? `${v.toFixed(1)}%` : `${Math.round(v)} Segments`)}
-          subtitle={activeModel}
+          subtitle={has_ground_truth ? activeModel : 'No churn target column'}
           badgeText={has_ground_truth ? 'Validated' : 'Unsupervised'}
           badgeTone={has_ground_truth ? 'indigo' : 'amber'}
           icon={Award}
@@ -113,23 +125,37 @@ export default function BusinessOverviewModule({ overview, activeModel, onNaviga
         />
 
         <AnimatedKpi
-          label="Top 20% Capture"
-          value={d2?.cum_gains_pct || 0}
-          format={(v) => `${v.toFixed(1)}%`}
-          subtitle={d1 ? `${d1.lift.toFixed(2)}x top-decile lift` : 'Priority ranking'}
-          badgeText="Lift"
-          badgeTone="indigo"
+          label={has_ground_truth ? 'Top 20% Capture' : 'Anomaly Watchlist'}
+          value={has_ground_truth ? d2?.cum_gains_pct || 0 : anomalies?.total_anomalies || 0}
+          format={(v) => (has_ground_truth ? `${v.toFixed(1)}%` : `${Math.round(v)} Flagged`)}
+          subtitle={
+            has_ground_truth
+              ? d1
+                ? `${d1.lift.toFixed(2)}x top-decile lift`
+                : 'Priority ranking'
+              : `${anomalies?.anomaly_rate_pct?.toFixed(1) || 0}% unusual behavior`
+          }
+          badgeText={has_ground_truth ? 'Lift' : 'Available'}
+          badgeTone={has_ground_truth ? 'indigo' : 'amber'}
           icon={TrendingUp}
           onClick={() => onNavigate('analytics')}
         />
 
         <AnimatedKpi
-          label="Projected Savings"
-          value={Math.round(simGain)}
-          format={(v) => `${v >= 0 ? '+' : ''}${formatMoney(Math.round(v))}`}
-          subtitle={`${anomalies?.total_anomalies || 0} behavior anomalies`}
-          badgeText="Net Gain"
-          badgeTone="emerald"
+          label={has_ground_truth ? 'Projected Savings' : 'Churn Forecast'}
+          value={has_ground_truth ? Math.round(simGain) : 0}
+          format={(v) =>
+            has_ground_truth
+              ? `${v >= 0 ? '+' : ''}${formatMoney(Math.round(v))}`
+              : 'Needs Labels'
+          }
+          subtitle={
+            has_ground_truth
+              ? `${anomalies?.total_anomalies || 0} behavior anomalies`
+              : 'Requires churn target column'
+          }
+          badgeText={has_ground_truth ? 'Estimated' : 'Requires Data'}
+          badgeTone={has_ground_truth ? 'emerald' : 'slate'}
           icon={AlertOctagon}
           onClick={() => onNavigate('revenue')}
         />
