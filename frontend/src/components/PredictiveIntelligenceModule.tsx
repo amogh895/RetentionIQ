@@ -1,9 +1,13 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, Bot, CheckCircle2, Loader2, Sparkles, UserCheck } from 'lucide-react';
+import { motion } from 'motion/react';
+import { AlertTriangle, Bot, CheckCircle2, Loader2, RotateCcw, Sparkles, UserCheck } from 'lucide-react';
 import { api } from '@/lib/api';
-import type { CustomerRecord, PredictionResponse } from '@/lib/types';
+import type { CustomerRecord, OverviewResponse, PredictionResponse, SimulatorSchema } from '@/lib/types';
+import InteractiveCard from './ui/InteractiveCard';
+import StatusIndicator from './ui/StatusIndicator';
+import { useCurrency } from './ui/CurrencyContext';
 
 export const DEFAULT_CUSTOMER = {
   customerID: 'SIM-7590',
@@ -81,27 +85,255 @@ const INTERNET_ADDONS = [
 ] as const;
 
 interface Props {
+  overview: OverviewResponse;
   activeModel: string;
   seededCustomer: CustomerRecord | null;
   onTriggerAgent?: (customerId: string) => Promise<void>;
 }
 
-export default function PredictiveIntelligenceModule({ activeModel, seededCustomer, onTriggerAgent }: Props) {
+function PredictionResultCard({
+  result,
+  loading,
+  error,
+  agentBusy,
+  customerId,
+  onTriggerAgent,
+  setAgentBusy,
+}: {
+  result: PredictionResponse | null;
+  loading: boolean;
+  error: string;
+  agentBusy: boolean;
+  customerId: string;
+  onTriggerAgent?: (customerId: string) => Promise<void>;
+  setAgentBusy: (v: boolean) => void;
+}) {
+  const probPct = result ? result.churn_probability * 100 : 0;
+  const maxAbsShap = result?.shap_drivers?.length
+    ? Math.max(...result.shap_drivers.map((d) => Math.abs(d.shap_value)), 0.05)
+    : 1;
+
+  return (
+    <div className="lg:col-span-7 space-y-5">
+      {error && (
+        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200">
+          {error}
+        </div>
+      )}
+
+      <InteractiveCard className="p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-indigo-500" />
+              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Predicted Churn Risk
+              </span>
+              {loading && <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" />}
+            </div>
+            <div className="text-4xl font-extrabold font-mono mt-2 text-slate-900 dark:text-white">
+              {probPct.toFixed(1)}%
+            </div>
+            <div className="mt-2 flex items-center gap-2 flex-wrap">
+              {result && (
+                <StatusIndicator
+                  label={result.risk_tier}
+                  tone={probPct >= 45 ? 'critical' : probPct >= 25 ? 'warning' : 'success'}
+                />
+              )}
+              {result && (
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  {result.recommended_action}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {onTriggerAgent && (
+            <button
+              type="button"
+              disabled={agentBusy}
+              onClick={async () => {
+                setAgentBusy(true);
+                try {
+                  await onTriggerAgent(customerId);
+                } finally {
+                  setAgentBusy(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white disabled:opacity-60 cursor-pointer"
+            >
+              {agentBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Bot className="w-3.5 h-3.5" />}
+              Generate AI Save Plan
+            </button>
+          )}
+        </div>
+
+        {result && (
+          <div className="mt-5 pt-4 border-t border-slate-100 dark:border-slate-800 space-y-4">
+            {/* Cross-Model Comparison */}
+            {Object.keys(result.all_model_probabilities || {}).length > 1 && (
+              <div className="flex flex-wrap gap-2">
+                {Object.entries(result.all_model_probabilities).map(([mName, mProb]) => (
+                  <div
+                    key={mName}
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono ${
+                      mName === result.active_model
+                        ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold'
+                        : 'border-slate-200 dark:border-slate-800 text-slate-500'
+                    }`}
+                  >
+                    {mName}: {(mProb * 100).toFixed(1)}%
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-slate-800 dark:text-slate-200">
+                  Explainable AI Driver Impact (SHAP)
+                </span>
+                <span className="text-slate-400">{result.active_model}</span>
+              </div>
+
+              <div className="space-y-2.5">
+                {(result.shap_drivers || []).slice(0, 6).map((d) => {
+                  const widthPct = Math.max(8, Math.round((Math.abs(d.shap_value) / maxAbsShap) * 100));
+                  const increasesRisk = d.shap_value >= 0;
+                  return (
+                    <div key={d.feature} className="space-y-1 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                          {increasesRisk ? (
+                            <AlertTriangle className="w-3 h-3 text-rose-500" />
+                          ) : (
+                            <CheckCircle2 className="w-3 h-3 text-emerald-500" />
+                          )}
+                          {d.label || d.feature}
+                          <span className="text-slate-400 font-normal">({d.value})</span>
+                        </span>
+                        <span
+                          className={`font-mono font-semibold ${
+                            increasesRisk
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-emerald-600 dark:text-emerald-400'
+                          }`}
+                        >
+                          {increasesRisk ? '+' : ''}
+                          {d.shap_value.toFixed(3)}
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                        <motion.div
+                          animate={{ width: `${widthPct}%` }}
+                          transition={{ duration: 0.3 }}
+                          className={`h-full rounded-full ${
+                            increasesRisk ? 'bg-rose-500' : 'bg-emerald-500'
+                          }`}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {result.retention_playbook?.length > 0 && (
+              <div className="mt-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3.5 text-xs">
+                <div className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5 mb-1.5">
+                  <UserCheck className="w-3.5 h-3.5 text-indigo-500" /> Recommended Retention Playbook
+                </div>
+                <ul className="space-y-1 text-slate-600 dark:text-slate-300 list-disc list-inside">
+                  {result.retention_playbook.map((step: string) => (
+                    <li key={step}>{step}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+      </InteractiveCard>
+    </div>
+  );
+}
+
+export default function PredictiveIntelligenceModule({
+  overview,
+  activeModel,
+  seededCustomer,
+  onTriggerAgent,
+}: Props) {
+  const { formatMoney } = useCurrency();
+  const [schema, setSchema] = useState<SimulatorSchema | null>(null);
+  const [schemaLoading, setSchemaLoading] = useState(true);
+
   const [form, setForm] = useState<Record<string, string | number>>(DEFAULT_CUSTOMER);
+  const [dynamicForm, setDynamicForm] = useState<Record<string, string | number>>({});
   const [autoTotal, setAutoTotal] = useState(true);
   const [result, setResult] = useState<PredictionResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [agentBusy, setAgentBusy] = useState(false);
   const [error, setError] = useState('');
 
+  // Fetch schema contract from backend for active dataset
   useEffect(() => {
-    if (seededCustomer) {
-      setAutoTotal(false);
-      setForm({ ...DEFAULT_CUSTOMER, ...seededCustomer });
+    let cancelled = false;
+    async function loadSchema() {
+      setSchemaLoading(true);
+      setResult(null);
+      setError('');
+      try {
+        const s = await api.simulatorSchema();
+        if (cancelled) return;
+        setSchema(s);
+        if (s.mode === 'dynamic') {
+          const defaults: Record<string, string | number> = {};
+          s.fields.forEach((f) => {
+            defaults[f.name] = f.default;
+          });
+          setDynamicForm(defaults);
+        }
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : 'Unable to load simulator schema.');
+      } finally {
+        if (!cancelled) setSchemaLoading(false);
+      }
     }
-  }, [seededCustomer]);
+    loadSchema();
+    return () => {
+      cancelled = true;
+    };
+  }, [overview.dataset_profile?.dataset_id, overview.dataset, overview.has_ground_truth]);
 
+  // Seed form when user opens a customer from Customer Intelligence
   useEffect(() => {
+    if (!seededCustomer) return;
+    setAutoTotal(false);
+    const { raw_attributes, ...rest } = seededCustomer;
+    const flat: Record<string, string | number> = { ...DEFAULT_CUSTOMER };
+    Object.entries(rest).forEach(([k, v]) => {
+      if (typeof v === 'string' || typeof v === 'number') flat[k] = v;
+    });
+    setForm(flat);
+
+    if (raw_attributes && schema?.mode === 'dynamic') {
+      const nextDyn: Record<string, string | number> = {};
+      schema.fields.forEach((f) => {
+        const rawVal = raw_attributes[f.name];
+        if (typeof rawVal === 'string' || typeof rawVal === 'number') {
+          nextDyn[f.name] = rawVal;
+        } else {
+          nextDyn[f.name] = f.default;
+        }
+      });
+      setDynamicForm(nextDyn);
+    }
+  }, [seededCustomer, schema]);
+
+  // Live prediction for full Telco mode
+  useEffect(() => {
+    if (schema?.mode !== 'telco_full') return;
     let cancelled = false;
     async function runPrediction() {
       setLoading(true);
@@ -122,72 +354,184 @@ export default function PredictiveIntelligenceModule({ activeModel, seededCustom
         if (!cancelled) setLoading(false);
       }
     }
-    const timer = setTimeout(runPrediction, 160);
+    const t = setTimeout(runPrediction, 160);
     return () => {
       cancelled = true;
-      clearTimeout(timer);
+      clearTimeout(t);
     };
-  }, [form, activeModel, autoTotal]);
+  }, [form, autoTotal, activeModel, schema?.mode]);
 
-  const updateField = (key: string, value: string | number) => {
-    setForm((prev) => {
-      const next = { ...prev, [key]: value };
-      if (key === 'PhoneService') {
-        next.MultipleLines = value === 'No' ? 'No phone service' : prev.MultipleLines === 'No phone service' ? 'No' : prev.MultipleLines;
+  // Live prediction for dynamic arbitrary-schema mode
+  useEffect(() => {
+    if (schema?.mode !== 'dynamic' || Object.keys(dynamicForm).length === 0) return;
+    let cancelled = false;
+    async function runDynamic() {
+      setLoading(true);
+      setError('');
+      try {
+        const res = await api.predictDynamic(
+          { ...dynamicForm, customerID: seededCustomer?.customerID || 'SIM-CUSTOM' },
+          activeModel
+        );
+        if (!cancelled) setResult(res);
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : 'Dynamic prediction failed');
+      } finally {
+        if (!cancelled) setLoading(false);
       }
-      if (key === 'InternetService') {
-        if (value === 'No') {
-          INTERNET_ADDONS.forEach(({ key: k }) => (next[k] = 'No internet service'));
-        } else if (prev.InternetService === 'No') {
-          INTERNET_ADDONS.forEach(({ key: k }) => (next[k] = 'No'));
-        }
-      }
-      return next;
-    });
-  };
+    }
+    const t = setTimeout(runDynamic, 180);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [dynamicForm, activeModel, schema?.mode, seededCustomer?.customerID]);
 
-  const probPct = result ? (result.churn_probability * 100).toFixed(1) : '--';
-  const maxAbsDriver = result?.shap_drivers?.length
-    ? Math.max(0.05, ...result.shap_drivers.map((d) => Math.abs(d.shap_value)))
-    : 1;
+  const setField = (k: string, v: string | number) => setForm((p) => ({ ...p, [k]: v }));
 
-  const badgeColors = {
-    low: 'bg-emerald-50 border-emerald-200 text-emerald-800',
-    moderate: 'bg-amber-50 border-amber-200 text-amber-800',
-    high: 'bg-rose-50 border-rose-200 text-rose-800',
-  };
+  if (schemaLoading) {
+    return (
+      <InteractiveCard className="p-8 max-w-2xl mx-auto text-center" hoverable={false}>
+        <Loader2 className="w-6 h-6 animate-spin text-indigo-500 mx-auto" />
+        <p className="text-xs text-slate-500 mt-2">Loading dataset simulator schema...</p>
+      </InteractiveCard>
+    );
+  }
 
-  const barColors = {
-    low: 'bg-emerald-500',
-    moderate: 'bg-amber-500',
-    high: 'bg-rose-500',
-  };
+  if (!schema || !schema.available || schema.mode === 'unavailable') {
+    return (
+      <InteractiveCard className="p-8 max-w-2xl mx-auto text-center space-y-3" hoverable={false}>
+        <Sparkles className="w-8 h-8 text-indigo-500 mx-auto" />
+        <h2 className="text-base font-bold text-slate-900 dark:text-slate-50">
+          Supervised Risk Simulator Unavailable for Active Dataset
+        </h2>
+        <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
+          {schema?.reason ||
+            overview.dataset_profile?.unavailable_capabilities?.risk_simulator ||
+            `The active ${overview.industry} dataset does not have a valid labeled churn target column. RetentionIQ will not fabricate churn probabilities without supervised labels.`}
+        </p>
+      </InteractiveCard>
+    );
+  }
 
-  const strengthLabel = (val: number) => {
-    const a = Math.abs(val);
-    if (a >= 0.45) return 'Strong impact';
-    if (a >= 0.15) return 'Moderate impact';
-    return 'Small impact';
-  };
+  // Dynamic Arbitrary-Schema What-If Simulator
+  if (schema.mode === 'dynamic') {
+    const resetDynamic = () => {
+      const defaults: Record<string, string | number> = {};
+      schema.fields.forEach((f) => {
+        defaults[f.name] = f.default;
+      });
+      setDynamicForm(defaults);
+    };
 
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-slate-900 dark:text-slate-50">
+              Dynamic Risk Simulator ({overview.industry})
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Auto-generated from the {schema.fields.length} predictive features in{' '}
+              <strong>{overview.dataset}</strong>. Powered by {activeModel}.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={resetDynamic}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 text-xs font-semibold transition cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" /> Reset to Dataset Medians
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <InteractiveCard className="lg:col-span-5 p-5 space-y-4 text-xs max-h-[600px] overflow-y-auto" hoverable={false}>
+            {schema.fields.map((field) => {
+              const val = dynamicForm[field.name] ?? field.default;
+              if (field.type === 'categorical') {
+                return (
+                  <div key={field.name}>
+                    <label className="font-semibold text-slate-600 dark:text-slate-300 block mb-1">
+                      {field.label}
+                    </label>
+                    <select
+                      value={String(val)}
+                      onChange={(e) =>
+                        setDynamicForm((prev) => ({ ...prev, [field.name]: e.target.value }))
+                      }
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+                    >
+                      {(field.options || []).map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                );
+              }
+              const numVal = Number(val);
+              return (
+                <div key={field.name}>
+                  <div className="flex justify-between font-semibold mb-1">
+                    <span className="text-slate-600 dark:text-slate-300">{field.label}</span>
+                    <span className="font-mono text-indigo-600 dark:text-indigo-400">
+                      {field.type === 'monetary' ? formatMoney(numVal, 2) : numVal}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={field.min ?? 0}
+                    max={field.max ?? 100}
+                    step={field.step ?? 1}
+                    value={Math.min(field.max ?? 100, Math.max(field.min ?? 0, numVal))}
+                    onChange={(e) =>
+                      setDynamicForm((prev) => ({ ...prev, [field.name]: Number(e.target.value) }))
+                    }
+                    className="w-full accent-indigo-600"
+                  />
+                </div>
+              );
+            })}
+          </InteractiveCard>
+
+          <PredictionResultCard
+            result={result}
+            loading={loading}
+            error={error}
+            agentBusy={agentBusy}
+            customerId={seededCustomer?.customerID || 'SIM-CUSTOM'}
+            onTriggerAgent={onTriggerAgent}
+            setAgentBusy={setAgentBusy}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  // Full Telco Schema Simulator
   return (
     <div className="space-y-6">
-      <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-bold text-slate-900">Predictive Risk &amp; Explainable AI Inspector</h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Test any customer profile to see their leave probability, plain-English risk drivers, and recommended save offers.
+          <h2 className="text-base font-bold text-slate-900 dark:text-slate-50">
+            Interactive Customer Risk Simulator
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Adjust account parameters to inspect live {activeModel} predictions and SHAP explanations.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
           {PRESETS.map((p) => (
             <button
               key={p.label}
+              type="button"
               onClick={() => {
-                setAutoTotal(false);
-                setForm({ ...p.data });
+                setAutoTotal(true);
+                setForm(p.data);
               }}
-              className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-300 text-slate-700 transition cursor-pointer"
+              className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 text-xs font-semibold transition cursor-pointer"
             >
               {p.label}
             </button>
@@ -196,52 +540,16 @@ export default function PredictiveIntelligenceModule({ activeModel, seededCustom
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-            <h3 className="text-sm font-bold text-slate-800">Customer Details ({String(form.customerID)})</h3>
-            <span className="text-[11px] text-slate-500">Champion Engine: {activeModel}</span>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
-              <div className="flex justify-between text-xs font-semibold text-slate-700">
-                <span>Months With Company</span>
-                <span className="font-mono text-indigo-700">{form.tenure} mos</span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={72}
-                value={Number(form.tenure)}
-                onChange={(e) => updateField('tenure', Number(e.target.value))}
-                className="w-full mt-2 accent-indigo-600"
-              />
-            </div>
-
-            <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
-              <div className="flex justify-between text-xs font-semibold text-slate-700">
-                <span>Monthly Bill</span>
-                <span className="font-mono text-indigo-700">${Number(form.MonthlyCharges).toFixed(2)}</span>
-              </div>
-              <input
-                type="range"
-                min={18}
-                max={120}
-                step={0.5}
-                value={Number(form.MonthlyCharges)}
-                onChange={(e) => updateField('MonthlyCharges', Number(e.target.value))}
-                className="w-full mt-2 accent-indigo-600"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+        <InteractiveCard className="lg:col-span-5 p-5 space-y-4 text-xs" hoverable={false}>
+          <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="font-semibold text-slate-700 block mb-1">Contract Length</label>
+              <label className="font-semibold text-slate-600 dark:text-slate-300 block mb-1">
+                Contract Term
+              </label>
               <select
                 value={String(form.Contract)}
-                onChange={(e) => updateField('Contract', e.target.value)}
-                className="w-full rounded-lg border border-slate-300 bg-white p-2 text-slate-800 font-medium"
+                onChange={(e) => setField('Contract', e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
               >
                 <option value="Month-to-month">Month-to-month</option>
                 <option value="One year">One year</option>
@@ -250,230 +558,105 @@ export default function PredictiveIntelligenceModule({ activeModel, seededCustom
             </div>
 
             <div>
-              <label className="font-semibold text-slate-700 block mb-1">Payment Method</label>
-              <select
-                value={String(form.PaymentMethod)}
-                onChange={(e) => updateField('PaymentMethod', e.target.value)}
-                className="w-full rounded-lg border border-slate-300 bg-white p-2 text-slate-800 font-medium"
-              >
-                <option value="Electronic check">Electronic check</option>
-                <option value="Mailed check">Mailed check</option>
-                <option value="Bank transfer (automatic)">Bank transfer (automatic)</option>
-                <option value="Credit card (automatic)">Credit card (automatic)</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="font-semibold text-slate-700 block mb-1">Internet Type</label>
+              <label className="font-semibold text-slate-600 dark:text-slate-300 block mb-1">
+                Internet Service
+              </label>
               <select
                 value={String(form.InternetService)}
-                onChange={(e) => updateField('InternetService', e.target.value)}
-                className="w-full rounded-lg border border-slate-300 bg-white p-2 text-slate-800 font-medium"
+                onChange={(e) => setField('InternetService', e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
               >
                 <option value="Fiber optic">Fiber optic</option>
                 <option value="DSL">DSL</option>
-                <option value="No">No internet service</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="font-semibold text-slate-700 block mb-1">Paperless Billing</label>
-              <select
-                value={String(form.PaperlessBilling)}
-                onChange={(e) => updateField('PaperlessBilling', e.target.value)}
-                className="w-full rounded-lg border border-slate-300 bg-white p-2 text-slate-800 font-medium"
-              >
-                <option value="Yes">Yes</option>
-                <option value="No">No</option>
+                <option value="No">No internet</option>
               </select>
             </div>
           </div>
 
           <div>
-            <div className="text-xs font-semibold text-slate-700 mb-2">
-              Extra Services &amp; Protection Add-ons
+            <label className="font-semibold text-slate-600 dark:text-slate-300 block mb-1">
+              Payment Method
+            </label>
+            <select
+              value={String(form.PaymentMethod)}
+              onChange={(e) => setField('PaymentMethod', e.target.value)}
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+            >
+              <option value="Electronic check">Electronic check</option>
+              <option value="Mailed check">Mailed check</option>
+              <option value="Bank transfer (automatic)">Bank transfer (automatic)</option>
+              <option value="Credit card (automatic)">Credit card (automatic)</option>
+            </select>
+          </div>
+
+          <div>
+            <div className="flex justify-between font-semibold mb-1">
+              <span className="text-slate-600 dark:text-slate-300">Tenure (Months)</span>
+              <span className="font-mono text-indigo-600 dark:text-indigo-400">{form.tenure} mo</span>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
-              {INTERNET_ADDONS.map(({ key: addon, label }) => {
-                const disabled = form.InternetService === 'No';
-                const checked = form[addon] === 'Yes';
+            <input
+              type="range"
+              min={1}
+              max={72}
+              value={Number(form.tenure)}
+              onChange={(e) => setField('tenure', Number(e.target.value))}
+              className="w-full accent-indigo-600"
+            />
+          </div>
+
+          <div>
+            <div className="flex justify-between font-semibold mb-1">
+              <span className="text-slate-600 dark:text-slate-300">Monthly Charges</span>
+              <span className="font-mono text-indigo-600 dark:text-indigo-400">
+                {formatMoney(Number(form.MonthlyCharges), 2)}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={18}
+              max={120}
+              step={0.5}
+              value={Number(form.MonthlyCharges)}
+              onChange={(e) => setField('MonthlyCharges', Number(e.target.value))}
+              className="w-full accent-indigo-600"
+            />
+          </div>
+
+          <div>
+            <span className="font-semibold text-slate-600 dark:text-slate-300 block mb-2">
+              Active Add-On Services
+            </span>
+            <div className="grid grid-cols-2 gap-2">
+              {INTERNET_ADDONS.map((a) => {
+                const active = form[a.key] === 'Yes';
                 return (
                   <button
-                    key={addon}
+                    key={a.key}
                     type="button"
-                    disabled={disabled}
-                    onClick={() => updateField(addon, checked ? 'No' : 'Yes')}
-                    className={`p-2 rounded-lg border text-left transition cursor-pointer ${
-                      disabled
-                        ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
-                        : checked
-                        ? 'bg-indigo-50 border-indigo-400 text-indigo-900 font-semibold'
-                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    onClick={() => setField(a.key, active ? 'No' : 'Yes')}
+                    className={`px-2.5 py-1.5 rounded-lg border text-left font-medium transition cursor-pointer ${
+                      active
+                        ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-400 text-indigo-700 dark:text-indigo-300'
+                        : 'border-slate-200 dark:border-slate-800 text-slate-500'
                     }`}
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="truncate">{label}</span>
-                      <span className="text-[10px] font-mono">{disabled ? 'N/A' : checked ? 'ON' : 'OFF'}</span>
-                    </div>
+                    {a.label}
                   </button>
                 );
               })}
             </div>
           </div>
+        </InteractiveCard>
 
-          <div className="flex items-center justify-between text-xs pt-2 border-t border-slate-100">
-            <label className="flex items-center gap-2 text-slate-600">
-              <input
-                type="checkbox"
-                checked={autoTotal}
-                onChange={(e) => setAutoTotal(e.target.checked)}
-                className="accent-indigo-600"
-              />
-              Auto-calculate Total Paid So Far
-            </label>
-            {!autoTotal && (
-              <input
-                type="number"
-                min={0}
-                step={10}
-                value={Number(form.TotalCharges)}
-                onChange={(e) => updateField('TotalCharges', Number(e.target.value))}
-                className="w-28 rounded-lg border border-slate-300 px-2 py-1 font-mono text-right"
-              />
-            )}
-          </div>
-        </div>
-
-        {/* Result Column */}
-        <div className="lg:col-span-6 space-y-5">
-          {error && <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs">{error}</div>}
-
-          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                Chance Customer Will Leave
-              </span>
-              {loading && <Loader2 className="w-4 h-4 text-indigo-600 animate-spin" />}
-            </div>
-
-            {result && (
-              <>
-                <div className="flex flex-wrap items-baseline justify-between gap-4 mt-3">
-                  <div className="flex items-baseline gap-2">
-                    <span className="text-4xl font-black font-mono text-slate-900">{probPct}%</span>
-                    <span className="text-xs text-slate-500">risk of cancelling</span>
-                  </div>
-                  <div className="text-right">
-                    <div className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
-                      Annual Revenue at Risk
-                    </div>
-                    <div className="text-lg font-bold font-mono text-slate-900">
-                      ${result.estimated_expected_ltv_at_risk.toFixed(0)}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="w-full h-3 bg-slate-100 rounded-full overflow-hidden mt-3">
-                  <div
-                    className={`h-full transition-all duration-300 ${barColors[result.risk_level]}`}
-                    style={{ width: `${Math.min(100, result.churn_probability * 100)}%` }}
-                  />
-                </div>
-
-                <div className={`mt-4 p-4 rounded-xl border ${badgeColors[result.risk_level]}`}>
-                  <div className="font-bold text-sm flex items-center gap-2">
-                    {result.risk_level === 'low' ? (
-                      <CheckCircle2 className="w-4 h-4" />
-                    ) : (
-                      <AlertTriangle className="w-4 h-4" />
-                    )}
-                    {result.risk_tier}
-                  </div>
-                  <p className="text-xs mt-1">{result.recommended_action}</p>
-                </div>
-
-                {onTriggerAgent && seededCustomer && (
-                  <button
-                    disabled={agentBusy}
-                    onClick={async () => {
-                      setAgentBusy(true);
-                      try {
-                        await onTriggerAgent(seededCustomer.customerID);
-                      } finally {
-                        setAgentBusy(false);
-                      }
-                    }}
-                    className="mt-4 w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer"
-                  >
-                    {agentBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Bot className="w-4 h-4" />}
-                    Draft Retention Plan &amp; Email via AI Agents
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-
-          {result && (
-            <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
-              <div className="pb-3 border-b border-slate-100">
-                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                  <Sparkles className="w-4 h-4 text-indigo-600" />
-                  Why This Customer Got This Score
-                </h3>
-                <p className="text-[11px] text-slate-500">
-                  Red bars push risk up &bull; Green bars help keep the customer loyal
-                </p>
-              </div>
-              <div className="space-y-2.5 mt-4">
-                {result.shap_drivers.slice(0, 7).map((d) => {
-                  const widthPct = Math.min(100, (Math.abs(d.shap_value) / maxAbsDriver) * 100);
-                  const isRisk = d.shap_value >= 0;
-                  return (
-                    <div key={d.feature} className="text-xs">
-                      <div className="flex justify-between items-center mb-1">
-                        <span className="font-medium text-slate-700">
-                          {d.label}: <span className="font-semibold text-slate-900">{d.value}</span>
-                        </span>
-                        <span className={`text-[11px] font-semibold ${isRisk ? 'text-rose-600' : 'text-emerald-600'}`}>
-                          {isRisk
-                            ? `Raises risk (${strengthLabel(d.shap_value)})`
-                            : `Keeps loyal (${strengthLabel(d.shap_value)})`}
-                        </span>
-                      </div>
-                      <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
-                        <div
-                          className={`h-full rounded-full transition-all duration-300 ${
-                            isRisk ? 'bg-rose-500' : 'bg-emerald-500'
-                          }`}
-                          style={{ width: `${widthPct}%` }}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {result && (
-            <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5 mb-3">
-                <UserCheck className="w-4 h-4 text-emerald-600" />
-                Suggested Retention Actions
-              </h3>
-              <ul className="space-y-2">
-                {result.retention_playbook.map((item, idx) => (
-                  <li key={idx} className="text-xs text-slate-700 flex items-start gap-2">
-                    <span className="w-5 h-5 rounded-full bg-indigo-50 text-indigo-700 font-bold text-[10px] flex items-center justify-center shrink-0 mt-0.5">
-                      {idx + 1}
-                    </span>
-                    <span>{item}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
+        <PredictionResultCard
+          result={result}
+          loading={loading}
+          error={error}
+          agentBusy={agentBusy}
+          customerId={String(form.customerID)}
+          onTriggerAgent={onTriggerAgent}
+          setAgentBusy={setAgentBusy}
+        />
       </div>
     </div>
   );

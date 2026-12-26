@@ -13,14 +13,22 @@ import {
   Loader2,
   LogOut,
   Megaphone,
+  Moon,
   ServerCrash,
   Sparkles,
+  Sun,
   Users,
 } from 'lucide-react';
 import { api, getStoredToken, setSessionExpiredHandler, setStoredToken } from '@/lib/api';
 import type { AuthUser, CustomerRecord, OverviewResponse } from '@/lib/types';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import AuthGate from '@/components/AuthGate';
+import { ThemeProvider, useTheme } from '@/components/ui/ThemeContext';
+import { CurrencyProvider } from '@/components/ui/CurrencyContext';
+import { ToastProvider, useToast } from '@/components/ui/ToastContext';
+import { ProcessingProvider, useProcessing } from '@/components/ui/ProcessingContext';
+import { DashboardSkeleton } from '@/components/ui/SkeletonLoader';
+import StatusIndicator from '@/components/ui/StatusIndicator';
 import BusinessOverviewModule from '@/components/BusinessOverviewModule';
 import CustomerIntelligenceModule from '@/components/CustomerIntelligenceModule';
 import RetentionAnalyticsModule from '@/components/RetentionAnalyticsModule';
@@ -42,6 +50,10 @@ const MODULES = [
 ] as const;
 
 function RetentionIQWorkspace() {
+  const { isDark, toggleTheme } = useTheme();
+  const { notify } = useToast();
+  const { runProcess } = useProcessing();
+
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [sessionMessage, setSessionMessage] = useState('');
@@ -51,7 +63,6 @@ function RetentionIQWorkspace() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [seededCustomer, setSeededCustomer] = useState<CustomerRecord | null>(null);
-  const [toast, setToast] = useState('');
 
   useEffect(() => {
     setSessionExpiredHandler(() => {
@@ -101,11 +112,6 @@ function RetentionIQWorkspace() {
     };
   }, [user]);
 
-  const showToast = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(''), 4000);
-  };
-
   const handleLogout = () => {
     setStoredToken(null);
     setUser(null);
@@ -115,7 +121,7 @@ function RetentionIQWorkspace() {
 
   if (!authChecked) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-500 gap-2 text-sm">
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-slate-500 gap-2 text-sm">
         <Loader2 className="w-5 h-5 animate-spin text-indigo-600" /> Checking workspace session...
       </div>
     );
@@ -141,79 +147,129 @@ function RetentionIQWorkspace() {
   };
 
   const handleTriggerAgent = async (customerId: string) => {
-    await api.generateWorkflow(customerId);
-    showToast(`AI agents generated a retention workflow for ${customerId}.`);
-    setActiveTab('automation');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    await runProcess({
+      title: `Generating AI Retention Strategy (${customerId})`,
+      description:
+        'RetentionIQ LangGraph agents are analysing customer risk drivers, recommending an offer, and drafting a human-approved retention message.',
+      completionTitle: `AI Retention Workflow Ready for ${customerId}`,
+      actionLabel: 'Review & Approve Workflow',
+      stages: [
+        'Loading customer risk & SHAP drivers',
+        'Evaluating retention intervention strategy',
+        'Drafting personalized outreach message',
+        'Queuing human-in-the-loop approval',
+      ],
+      task: async ({ setStage }) => {
+        setStage(0, 'Sending customer context to LangGraph agent pipeline...');
+        const wf = await api.generateWorkflow(customerId);
+        setStage(3, 'Workflow persisted for manager review.');
+        return {
+          result: wf,
+          summaryMetrics: [
+            { label: 'Customer ID', value: wf.customer_id },
+            { label: 'Segment', value: wf.segment_name },
+            { label: 'Risk Score', value: `${wf.risk_score_pct.toFixed(1)}%` },
+            { label: 'Status', value: 'Pending Approval' },
+          ],
+        };
+      },
+      onSuccess: () => {
+        notify(`AI workflow queued for ${customerId}`, 'success');
+        setActiveTab('automation');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      },
+    });
   };
 
   const visibleModules = MODULES.filter((m) => (m.roles as readonly string[]).includes(user.role));
-  const activeModel = overview?.best_model || 'Deep Learning (PyTorch)';
+  const hasData = Boolean(overview && overview.has_data !== false && overview.sample_size_total > 0);
+  const activeModel = hasData ? overview?.best_model || 'Deep Learning (PyTorch)' : 'Awaiting Dataset';
   const segmentNames = (overview?.analytics?.segments || []).map((s) => s.segment);
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
-      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-900 text-white border-b border-indigo-500/20 shadow-lg">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-bold uppercase tracking-wider bg-indigo-500/20 text-indigo-300 border border-indigo-400/30">
-                <Layers className="w-3.5 h-3.5" /> RetentionIQ Enterprise
-              </span>
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-white/10 text-indigo-100 border border-white/15">
-                {user.org_name} &bull; {user.role.toUpperCase()}
-              </span>
-              {overview && (
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-400/30">
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                  {overview.industry} &bull; {overview.sample_size_total.toLocaleString()} Customers
-                </span>
-              )}
-            </div>
-            <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight mt-1.5">
-              Enterprise AI Customer Retention &amp; Intelligence Platform
-            </h1>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            {overview && (
-              <div className="flex items-center gap-2 bg-white/5 border border-white/15 rounded-xl px-3.5 py-2">
-                <Award className="w-4 h-4 text-amber-400 shrink-0" />
-                <div className="text-left leading-tight">
-                  <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
-                    Champion Engine
-                  </div>
-                  <div className="text-xs font-bold text-indigo-200">
-                    {activeModel} ({overview.best_model_accuracy_pct}%)
-                  </div>
+    <CurrencyProvider currency={overview?.currency}>
+    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 flex-wrap">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center shadow-xs">
+                <Layers className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="text-sm font-bold tracking-tight leading-none">RetentionIQ</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  {user.org_name} &bull; {user.role.toUpperCase()}
                 </div>
               </div>
+            </div>
+
+            {overview && (
+              <StatusIndicator
+                label={
+                  hasData
+                    ? `${overview.industry} • ${overview.sample_size_total.toLocaleString()} Accounts (${overview.currency?.code || 'USD'})`
+                    : `${overview.industry} • Awaiting Dataset`
+                }
+                tone={hasData ? 'success' : 'warning'}
+                pulse={hasData}
+              />
             )}
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            {overview && (
+              <div className="flex items-center gap-2 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 rounded-lg px-3 py-1.5">
+                <Award className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                  {activeModel} ({overview.best_model_accuracy_pct}%)
+                </span>
+              </div>
+            )}
+
             <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 transition cursor-pointer"
+            >
+              {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
               onClick={handleLogout}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold text-slate-200 border border-white/15 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 transition cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" /> Sign Out
             </button>
           </div>
         </div>
 
-        <nav aria-label="Primary modules" className="max-w-7xl mx-auto px-4 sm:px-6 flex overflow-x-auto gap-1 pt-1">
+        <nav aria-label="Primary modules" className="max-w-7xl mx-auto px-4 sm:px-6 flex overflow-x-auto gap-1">
           {visibleModules.map((mod) => {
             const Icon = mod.icon;
             const active = activeTab === mod.id;
             return (
               <button
                 key={mod.id}
+                type="button"
                 onClick={() => setActiveTab(mod.id)}
-                className={`flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-t-xl border-b-2 whitespace-nowrap transition cursor-pointer ${
+                className={`relative flex items-center gap-1.5 px-3 py-2.5 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                   active
-                    ? 'bg-slate-50 text-indigo-700 border-indigo-600'
-                    : 'text-slate-300 hover:text-white border-transparent hover:bg-white/5'
+                    ? 'text-indigo-600 dark:text-indigo-400'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5" />
                 {mod.label}
+                {active && (
+                  <motion.div
+                    layoutId="activeModuleTab"
+                    transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                    className="absolute bottom-0 left-1 right-1 h-0.5 rounded-full bg-indigo-600 dark:bg-indigo-400"
+                  />
+                )}
               </button>
             );
           })}
@@ -221,19 +277,10 @@ function RetentionIQWorkspace() {
       </header>
 
       <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-7 flex-1">
-        {toast && (
-          <div className="mb-5 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
-            {toast}
-          </div>
-        )}
-
         {loading ? (
-          <div className="flex flex-col items-center justify-center py-24 text-slate-500 gap-3">
-            <Loader2 className="w-8 h-8 animate-spin text-indigo-600" />
-            <p className="text-sm font-medium">Loading tenant workspace intelligence...</p>
-          </div>
+          <DashboardSkeleton />
         ) : error ? (
-          <div className="bg-rose-50 border border-rose-200 rounded-2xl p-6 text-rose-900 flex items-start gap-3">
+          <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-2xl p-6 text-rose-900 dark:text-rose-200 flex items-start gap-3">
             <ServerCrash className="w-6 h-6 text-rose-600 shrink-0 mt-0.5" />
             <div>
               <h3 className="font-bold text-sm">Connection Error</h3>
@@ -243,12 +290,40 @@ function RetentionIQWorkspace() {
         ) : overview ? (
           <AnimatePresence mode="wait">
             <motion.div
-              key={activeTab}
+              key={!hasData && activeTab !== 'data' ? 'empty-onboarding' : activeTab}
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
               transition={{ duration: 0.16 }}
             >
+              {!hasData && activeTab !== 'data' ? (
+                <div className="max-w-2xl mx-auto my-10 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center shadow-sm space-y-4">
+                  <div className="w-12 h-12 rounded-2xl bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mx-auto">
+                    <Database className="w-6 h-6" />
+                  </div>
+                  <h2 className="text-lg font-bold text-slate-900 dark:text-white">
+                    No Customer Data Uploaded Yet for {user.org_name}
+                  </h2>
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
+                    RetentionIQ does not display fabricated numbers for new organizations. Upload your{' '}
+                    <strong>{overview.industry}</strong> customer CSV in{' '}
+                    <strong>Data Sources &amp; MLOps</strong> to generate real churn predictions,
+                    behavioral segments, CLV exposure, and AI retention workflows.
+                  </p>
+                  <div className="pt-2 flex flex-wrap justify-center gap-3">
+                    {user.role !== 'viewer' && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('data')}
+                        className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white transition cursor-pointer"
+                      >
+                        Upload Customer CSV
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <>
               {activeTab === 'overview' && (
                 <BusinessOverviewModule
                   overview={overview}
@@ -260,6 +335,8 @@ function RetentionIQWorkspace() {
                 <CustomerIntelligenceModule
                   activeModel={activeModel}
                   segments={segmentNames}
+                  datasetProfile={overview.dataset_profile}
+                  hasGroundTruth={overview.has_ground_truth}
                   userRole={user.role}
                   onInspectCustomer={handleInspectCustomer}
                   onTriggerAgent={handleTriggerAgent}
@@ -268,6 +345,7 @@ function RetentionIQWorkspace() {
               {activeTab === 'analytics' && <RetentionAnalyticsModule overview={overview} />}
               {activeTab === 'predict' && (
                 <PredictiveIntelligenceModule
+                  overview={overview}
                   activeModel={activeModel}
                   seededCustomer={seededCustomer}
                   onTriggerAgent={user.role !== 'viewer' ? handleTriggerAgent : undefined}
@@ -284,19 +362,26 @@ function RetentionIQWorkspace() {
                   userRole={user.role}
                   onOverviewUpdate={(ov) => {
                     setOverview(ov);
-                    showToast(`Updated ${ov.industry} workspace (${ov.sample_size_total.toLocaleString()} records).`);
+                    notify(
+                      `Updated ${ov.industry} workspace`,
+                      'success',
+                      `${ov.sample_size_total.toLocaleString()} customer records loaded.`
+                    );
                   }}
                 />
+              )}
+                </>
               )}
             </motion.div>
           </AnimatePresence>
         ) : null}
       </main>
 
-      <footer className="border-t border-slate-200 bg-white py-5 text-center text-xs text-slate-500">
-        RetentionIQ Enterprise AI &bull; Workspace: <strong>{user.org_name}</strong> &bull; Champion: <strong>{activeModel}</strong>
+      <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 py-4 text-center text-xs text-slate-500 dark:text-slate-400">
+        RetentionIQ Enterprise AI &bull; Workspace: <strong className="text-slate-700 dark:text-slate-200">{user.org_name}</strong> &bull; Champion: <strong className="text-slate-700 dark:text-slate-200">{activeModel}</strong>
       </footer>
     </div>
+    </CurrencyProvider>
   );
 }
 
@@ -304,7 +389,13 @@ export default function RetentionIQApp() {
   return (
     <ErrorBoundary>
       <MotionConfig reducedMotion="user">
-        <RetentionIQWorkspace />
+        <ThemeProvider>
+          <ToastProvider>
+            <ProcessingProvider>
+              <RetentionIQWorkspace />
+            </ProcessingProvider>
+          </ToastProvider>
+        </ThemeProvider>
       </MotionConfig>
     </ErrorBoundary>
   );

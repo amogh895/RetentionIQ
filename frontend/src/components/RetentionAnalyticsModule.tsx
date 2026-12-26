@@ -1,9 +1,14 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
+import { motion } from 'motion/react';
 import { AlertTriangle, Compass, ShieldAlert, Users } from 'lucide-react';
 import type { EChartsOption } from 'echarts';
 import EChartBox from './EChartBox';
+import AnimatedKpi from './ui/AnimatedKpi';
+import InteractiveCard from './ui/InteractiveCard';
+import StatusIndicator from './ui/StatusIndicator';
+import { useCurrency } from './ui/CurrencyContext';
 import type { OverviewResponse } from '@/lib/types';
 
 const SEGMENT_COLORS: Record<string, string> = {
@@ -13,21 +18,32 @@ const SEGMENT_COLORS: Record<string, string> = {
   'High-Value Loyalists': '#059669',
 };
 
-const DRIVER_TABS = [
-  { key: 'contract', label: 'Contract Length' },
-  { key: 'payment', label: 'Payment Method' },
-  { key: 'internet', label: 'Internet Type' },
-  { key: 'security', label: 'Security Add-ons' },
-] as const;
-
 export default function RetentionAnalyticsModule({ overview }: { overview: OverviewResponse }) {
-  const [driverTab, setDriverTab] = useState<'contract' | 'payment' | 'internet' | 'security'>('contract');
-  const { analytics, segment_drivers } = overview;
+  const { formatMoney } = useCurrency();
+  const { analytics, segment_drivers, dynamic_drivers } = overview;
+
+  const driverTabs = useMemo(() => {
+    if (dynamic_drivers && dynamic_drivers.length > 0) {
+      return dynamic_drivers.map((g) => ({ key: g.column, label: g.label, items: g.items }));
+    }
+    return [
+      { key: 'contract', label: 'Contract', items: segment_drivers?.contract || [] },
+      { key: 'payment', label: 'Payment', items: segment_drivers?.payment || [] },
+      { key: 'internet', label: 'Service', items: segment_drivers?.internet || [] },
+      { key: 'security', label: 'Add-ons', items: segment_drivers?.security || [] },
+    ].filter((t) => t.items.length > 0);
+  }, [dynamic_drivers, segment_drivers]);
+
+  const [driverTab, setDriverTab] = useState<string>('');
+  const [selectedSegment, setSelectedSegment] = useState<string | null>(null);
+
+  const activeTabKey = driverTabs.some((t) => t.key === driverTab) ? driverTab : driverTabs[0]?.key || '';
+  const activeDrivers = driverTabs.find((t) => t.key === activeTabKey)?.items || [];
+
   const segments = analytics?.segments || [];
   const scatter = analytics?.cluster_scatter || [];
   const survival = analytics?.survival_curves;
   const anomalies = analytics?.anomaly_summary;
-  const activeDrivers = segment_drivers?.[driverTab] || [];
 
   const clusterOption: EChartsOption = useMemo(() => {
     const grouped: Record<string, number[][]> = {};
@@ -41,13 +57,19 @@ export default function RetentionAnalyticsModule({ overview }: { overview: Overv
       }
     });
 
-    const series: EChartsOption['series'] = Object.entries(grouped).map(([seg, coords]) => ({
-      name: seg,
-      type: 'scatter',
-      symbolSize: 8,
-      data: coords,
-      itemStyle: { color: SEGMENT_COLORS[seg] || '#6366F1', opacity: 0.78 },
-    }));
+    const series: EChartsOption['series'] = Object.entries(grouped).map(([seg, coords]) => {
+      const dimmed = selectedSegment !== null && selectedSegment !== seg;
+      return {
+        name: seg,
+        type: 'scatter',
+        symbolSize: dimmed ? 6 : 9,
+        data: coords,
+        itemStyle: {
+          color: SEGMENT_COLORS[seg] || '#6366F1',
+          opacity: dimmed ? 0.18 : 0.85,
+        },
+      };
+    });
 
     if (anomalyPts.length) {
       series.push({
@@ -68,199 +90,214 @@ export default function RetentionAnalyticsModule({ overview }: { overview: Overv
       yAxis: { type: 'value', name: 'Spend Dimension 2' },
       series,
     };
-  }, [scatter]);
+  }, [scatter, selectedSegment]);
 
   const survivalOption: EChartsOption = useMemo(() => {
     const curves = survival?.curves || {};
-    const months = (curves['Month-to-month'] || []).map((p) => `${p.month}m`);
+    const keys = Object.keys(curves);
+    const months = keys.length ? (curves[keys[0]] || []).map((p) => `${p.month}m`) : [];
+    const palette = ['#E11D48', '#F59E0B', '#059669', '#4F46E5'];
     return {
       tooltip: { trigger: 'axis' },
       legend: { bottom: 0, textStyle: { fontSize: 11 } },
       grid: { left: 46, right: 18, top: 18, bottom: 42 },
       xAxis: { type: 'category', data: months },
       yAxis: { type: 'value', min: 0, max: 100, axisLabel: { formatter: '{value}%' } },
-      series: [
-        {
-          name: 'Month-to-month',
-          type: 'line',
-          smooth: true,
-          data: (curves['Month-to-month'] || []).map((p) => p.survival_pct),
-          lineStyle: { width: 3, color: '#E11D48' },
-          itemStyle: { color: '#E11D48' },
-        },
-        {
-          name: 'One year',
-          type: 'line',
-          smooth: true,
-          data: (curves['One year'] || []).map((p) => p.survival_pct),
-          lineStyle: { width: 2.5, color: '#F59E0B' },
-          itemStyle: { color: '#F59E0B' },
-        },
-        {
-          name: 'Two year',
-          type: 'line',
-          smooth: true,
-          data: (curves['Two year'] || []).map((p) => p.survival_pct),
-          lineStyle: { width: 2.5, color: '#059669' },
-          itemStyle: { color: '#059669' },
-        },
-      ],
+      series: keys.map((k, idx) => ({
+        name: k,
+        type: 'line',
+        smooth: true,
+        data: (curves[k] || []).map((p) => p.survival_pct),
+        lineStyle: { width: 2.5, color: palette[idx % palette.length] },
+        itemStyle: { color: palette[idx % palette.length] },
+      })),
     };
   }, [survival]);
 
   return (
     <div className="space-y-6">
-      {/* Unsupervised & Survival KPI strip */}
       <section className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="flex items-center justify-between text-xs font-semibold uppercase text-slate-500">
-            <span>Discovered Personas</span>
-            <Users className="w-4 h-4 text-indigo-600" />
-          </div>
-          <div className="text-2xl font-extrabold text-slate-900 mt-2">{segments.length} Segments</div>
-          <p className="text-xs text-slate-500 mt-1">
-            Automatically grouped via K-Means behavioral clustering
-          </p>
-        </div>
-
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="flex items-center justify-between text-xs font-semibold uppercase text-slate-500">
-            <span>Unusual Behavior Alerts</span>
-            <ShieldAlert className="w-4 h-4 text-amber-600" />
-          </div>
-          <div className="text-2xl font-extrabold text-amber-600 mt-2">
-            {anomalies?.total_anomalies || 0} Accounts ({anomalies?.anomaly_rate_pct || 0}%)
-          </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Detected via PyTorch Autoencoder + Isolation Forest ({anomalies?.avg_anomaly_churn_pct || 0}% avg risk)
-          </p>
-        </div>
-
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="flex items-center justify-between text-xs font-semibold uppercase text-slate-500">
-            <span>Typical Monthly Plan Lifespan</span>
-            <Compass className="w-4 h-4 text-rose-600" />
-          </div>
-          <div className="text-2xl font-extrabold text-rose-600 mt-2">
-            {survival?.median_retention_months?.['Month-to-month'] ?? 24} Months
-          </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Time until 50% of Month-to-Month customers cancel (Survival Curve)
-          </p>
-        </div>
+        <AnimatedKpi
+          label="Discovered Personas"
+          value={segments.length}
+          format={(v) => `${Math.round(v)} Segments`}
+          subtitle="K-Means behavioral clustering"
+          badgeText={
+            analytics?.cluster_quality?.silhouette_score !== undefined
+              ? `Silhouette ${analytics.cluster_quality.silhouette_score.toFixed(2)}`
+              : 'Validated'
+          }
+          badgeTone="indigo"
+          icon={Users}
+        />
+        <AnimatedKpi
+          label="Behavior Anomalies"
+          value={anomalies?.total_anomalies || 0}
+          format={(v) => `${Math.round(v)} Accounts`}
+          subtitle={`${anomalies?.anomaly_rate_pct?.toFixed(1) || 0}% flagged by Isolation Forest + AE`}
+          badgeText="Watchlist"
+          badgeTone="amber"
+          icon={ShieldAlert}
+        />
+        <AnimatedKpi
+          label="Median M2M Survival"
+          value={survival?.median_retention_months?.['Month-to-month'] || 0}
+          format={(v) => `${v.toFixed(0)} mo`}
+          subtitle={
+            survival?.censoring_rate_pct !== undefined
+              ? `Censoring rate: ${survival.censoring_rate_pct.toFixed(1)}%`
+              : 'Kaplan-Meier survival'
+          }
+          badgeText="Kaplan-Meier"
+          badgeTone="emerald"
+          icon={Compass}
+        />
       </section>
 
-      {/* Behavioral Segment Personas Table */}
-      <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
-        <div className="pb-4 border-b border-slate-100">
-          <h3 className="text-base font-bold text-slate-900">Unsupervised Customer Segments &amp; Exposure</h3>
-          <p className="text-xs text-slate-500">
-            Hidden customer personas discovered automatically from tenure, billing, and add-on usage
-          </p>
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mt-4">
-          {segments.map((s) => (
-            <div key={s.segment} className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
-              <div className="flex items-center justify-between">
+      {/* Interactive Segment Selector Cards */}
+      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+        {segments.map((seg) => {
+          const isSelected = selectedSegment === seg.segment;
+          return (
+            <InteractiveCard
+              key={seg.segment}
+              selected={isSelected}
+              onClick={() => setSelectedSegment((prev) => (prev === seg.segment ? null : seg.segment))}
+              className="p-4"
+            >
+              <div className="flex items-center justify-between gap-2">
                 <span
-                  className="w-3 h-3 rounded-full"
-                  style={{ backgroundColor: SEGMENT_COLORS[s.segment] || '#4F46E5' }}
+                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                  style={{ backgroundColor: SEGMENT_COLORS[seg.segment] || '#6366F1' }}
                 />
-                {s.anomaly_count > 0 && (
-                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-700 bg-amber-100 px-2 py-0.5 rounded-full">
-                    <AlertTriangle className="w-3 h-3" /> {s.anomaly_count} unusual
-                  </span>
-                )}
+                <StatusIndicator
+                  label={`${seg.avg_churn_risk_pct.toFixed(1)}% Churn`}
+                  tone={
+                    seg.avg_churn_risk_pct >= 35
+                      ? 'critical'
+                      : seg.avg_churn_risk_pct >= 20
+                        ? 'warning'
+                        : 'success'
+                  }
+                />
               </div>
-              <div className="font-bold text-sm text-slate-900">{s.segment}</div>
-              <div className="grid grid-cols-2 gap-2 text-xs pt-1">
-                <div>
-                  <div className="text-slate-400">Accounts</div>
-                  <div className="font-mono font-bold text-slate-900">{s.customers}</div>
-                </div>
-                <div>
-                  <div className="text-slate-400">Leave Risk</div>
-                  <div className="font-mono font-bold text-rose-700">{s.avg_churn_risk_pct}%</div>
-                </div>
-                <div>
-                  <div className="text-slate-400">Avg Stay</div>
-                  <div className="font-mono font-semibold text-slate-800">{s.avg_tenure_months}m</div>
-                </div>
-                <div>
-                  <div className="text-slate-400">Rev at Risk</div>
-                  <div className="font-mono font-bold text-indigo-700">
-                    ${Math.round(s.total_revenue_at_risk).toLocaleString()}
-                  </div>
-                </div>
+              <div className="text-xs font-bold text-slate-900 dark:text-slate-100 mt-2.5">
+                {seg.segment}
               </div>
-            </div>
-          ))}
-        </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 flex justify-between font-mono">
+                <span>{seg.customers.toLocaleString()} accts</span>
+                <span>{formatMoney(seg.avg_monthly_bill)}/mo</span>
+              </div>
+            </InteractiveCard>
+          );
+        })}
       </section>
 
-      {/* ECharts: Cluster Scatter + Survival Curve */}
-      <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <h4 className="text-sm font-bold text-slate-900">Customer Behavior Cluster &amp; Anomaly Map</h4>
-          <p className="text-[11px] text-slate-500 mb-2">
-            2D behavioral projection showing customer personas and flagged unusual accounts
-          </p>
+      {/* PCA Cluster Map & Survival Curves */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <InteractiveCard className="p-5 sm:p-6">
+          <div className="flex items-center justify-between mb-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50">
+                PCA Behavioral Segment Map
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {selectedSegment
+                  ? `Highlighting: ${selectedSegment} (click card again to reset)`
+                  : 'Click a segment card above to isolate its cluster'}
+              </p>
+            </div>
+            {anomalies && anomalies.total_anomalies > 0 && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                <AlertTriangle className="w-3.5 h-3.5" /> {anomalies.total_anomalies} outliers
+              </span>
+            )}
+          </div>
           <EChartBox option={clusterOption} height={290} />
-        </div>
+        </InteractiveCard>
 
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <h4 className="text-sm font-bold text-slate-900">Customer Survival Over Time (By Plan Term)</h4>
-          <p className="text-[11px] text-slate-500 mb-2">
-            Percentage of customers still active month-by-month (Kaplan-Meier retention curve)
-          </p>
-          <EChartBox option={survivalOption} height={290} />
-        </div>
-      </section>
+        <InteractiveCard className="p-5 sm:p-6">
+          <div className="mb-3">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50">
+              Kaplan-Meier Retention Survival Curves
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Estimated share of customers remaining active over tenure months
+            </p>
+          </div>
+          {survival?.available === false || Object.keys(survival?.curves || {}).length === 0 ? (
+            <div className="h-[260px] flex items-center justify-center text-center px-6 text-xs text-slate-500 dark:text-slate-400 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
+              {overview.dataset_profile?.unavailable_capabilities?.survival_analysis ||
+                'Survival curves require both a tenure/duration column and a labeled churn target.'}
+            </div>
+          ) : (
+            <EChartBox option={survivalOption} height={290} />
+          )}
+        </InteractiveCard>
+      </div>
 
-      {/* Category Churn Drivers */}
-      <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-100">
+      {/* Segment Drivers */}
+      <InteractiveCard className="p-5 sm:p-6" hoverable={false}>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
           <div>
-            <h4 className="text-sm font-bold text-slate-900">Why Customers Leave (By Category)</h4>
-            <p className="text-xs text-slate-500">Compare cancellation rates across plan details</p>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50">
+              Category Churn Breakdown
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Explore churn concentration across customer attributes
+            </p>
           </div>
-          <div className="flex flex-wrap gap-1.5">
-            {DRIVER_TABS.map((t) => (
-              <button
-                key={t.key}
-                onClick={() => setDriverTab(t.key)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                  driverTab === t.key
-                    ? 'bg-indigo-600 text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl">
+            {driverTabs.map((t) => {
+              const active = activeTabKey === t.key;
+              return (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => setDriverTab(t.key)}
+                  className={`relative px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                    active ? 'text-slate-900 dark:text-white' : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="driverSubTab"
+                      className="absolute inset-0 rounded-lg bg-white dark:bg-slate-900 shadow-xs"
+                    />
+                  )}
+                  <span className="relative z-10">{t.label}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
-          {activeDrivers.map((seg) => (
-            <div key={seg.name} className="text-xs">
-              <div className="flex justify-between items-center mb-1">
-                <span className="font-semibold text-slate-800">
-                  {seg.name} <span className="font-normal text-slate-400">({seg.count} accounts)</span>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          {activeDrivers.map((d) => (
+            <div
+              key={d.name}
+              className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 bg-slate-50/70 dark:bg-slate-950/40"
+            >
+              <div className="flex justify-between items-center text-xs font-semibold">
+                <span className="text-slate-800 dark:text-slate-200">{d.name}</span>
+                <span className="font-mono text-rose-600 dark:text-rose-400">
+                  {(d.churn_rate * 100).toFixed(1)}%
                 </span>
-                <span className="font-mono font-bold text-slate-900">{seg.churn_rate}% leave</span>
               </div>
-              <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
-                <div
-                  className={`h-full rounded-full ${
-                    seg.churn_rate >= 35 ? 'bg-rose-500' : seg.churn_rate >= 20 ? 'bg-amber-500' : 'bg-emerald-500'
-                  }`}
-                  style={{ width: `${Math.min(100, seg.churn_rate)}%` }}
+              <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 mt-2 overflow-hidden">
+                <motion.div
+                  initial={{ width: 0 }}
+                  animate={{ width: `${Math.min(100, d.churn_rate * 100)}%` }}
+                  className="h-full rounded-full bg-indigo-600"
                 />
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
+                {d.count.toLocaleString()} accounts
               </div>
             </div>
           ))}
         </div>
-      </section>
+      </InteractiveCard>
     </div>
   );
 }

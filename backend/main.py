@@ -33,10 +33,12 @@ from backend.observability import ObservabilityAndSecurityMiddleware, metrics_co
 from backend.schemas import (
     CampaignCreate,
     CustomerInput,
+    DynamicPredictRequest,
     LoginRequest,
     MembershipCreateRequest,
     PredictionResponse,
     RegisterRequest,
+    RemapDatasetRequest,
     SampleDatasetRequest,
     SimulationRequest,
     SimulationResponse,
@@ -172,15 +174,15 @@ def _seed_initial_records() -> None:
             for c in top_custs:
                 rec = engine.get_customer_record(c["customerID"])
                 if rec:
+                    raw_a = rec.get("raw_attributes", {})
+                    top_d = [f"{k}: {v}" for k, v in list(raw_a.items())[:3]]
                     agent_out = run_retention_agent_workflow(
                         rec,
                         industry=engine.bundle.get("industry", "Telecom"),
-                        top_drivers=[
-                            f"Contract: {rec['Contract']}",
-                            f"Stay: {rec['tenure']} months",
-                            f"Monthly Bill: ${rec['MonthlyCharges']:.0f}",
-                        ],
+                        top_drivers=top_d,
                         org_id=1,
+                        dataset_id=(engine.bundle.get("dataset_profile") or {}).get("dataset_id", ""),
+                        currency_symbol=(engine.bundle.get("currency") or {}).get("symbol", "$"),
                     )
                     db.add(
                         WorkflowApproval(
@@ -297,18 +299,9 @@ def register_org_and_user(
     db.add(OrganizationMembership(org_id=org.id, user_id=user.id, role="admin"))
     db.commit()
 
-    # Initialize isolated tenant engine
+    # Initialize isolated tenant engine in empty state until real customer data is uploaded
     eng = get_engine(org_id=org.id)
-    ov = eng.get_overview()
-    register_model_version(
-        db=db,
-        org_id=org.id,
-        model_name=ov["best_model"],
-        industry=org.industry,
-        metrics=eng.bundle["test_evaluations"].get(ov["best_model"], {}),
-        stage="champion",
-        user_id=user.id,
-    )
+    eng.bundle["industry"] = org.industry
     record_audit_log(db, org.id, user.id, "org.register", "organization", str(org.id), {"industry": org.industry})
 
     token = create_access_token(user.id, user.email, org.id, "admin")
@@ -472,8 +465,14 @@ def add_org_member(
 def get_overview(
     model_name: Optional[str] = Query(None),
     ctx: TenantContext = Depends(get_current_context),
+    db: Session = Depends(get_db),
 ):
-    return get_engine(ctx.org_id).get_overview(active_model=model_name)
+    eng = get_engine(ctx.org_id)
+    if eng.bundle.get("is_empty"):
+        org = db.execute(select(Organization).where(Organization.id == ctx.org_id)).scalar_one_or_none()
+        if org is not None and org.industry:
+            eng.bundle["industry"] = org.industry
+    return eng.get_overview(active_model=model_name)
 
 
 @api_router.post("/dataset/upload")
@@ -482,6 +481,7 @@ async def upload_dataset_csv(
     industry: str = Form("Telecom"),
     retrain_mode: str = Form("evaluate_only"),
     model_name: Optional[str] = Form(None),
+    manual_mapping_json: Optional[str] = Form(None),
     ctx: TenantContext = Depends(require_roles(["admin", "manager", "analyst"])),
     db: Session = Depends(get_db),
 ):
@@ -489,6 +489,15 @@ async def upload_dataset_csv(
         raise HTTPException(status_code=400, detail="Please upload a valid .csv file.")
     if retrain_mode == "promote_if_approved" and ctx.role not in {"admin", "manager"}:
         raise HTTPException(status_code=403, detail="Only admin or manager roles can promote production models.")
+
+    manual_mapping: Optional[dict] = None
+    if manual_mapping_json:
+        try:
+            parsed = json.loads(manual_mapping_json)
+            if isinstance(parsed, dict):
+                manual_mapping = {str(k): str(v) for k, v in parsed.items() if v}
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="Invalid manual_mapping_json payload.")
 
     try:
         raw_bytes = await file.read()
@@ -500,7 +509,7 @@ async def upload_dataset_csv(
         if len(df) > 50000:
             raise HTTPException(status_code=400, detail="Dataset limit is 50,000 rows per upload.")
         engine = get_engine(ctx.org_id)
-        await run_in_threadpool(engine.load_custom_csv, df, file.filename, industry, retrain_mode)
+        await run_in_threadpool(engine.load_custom_csv, df, file.filename, industry, retrain_mode, manual_mapping)
         ov = engine.get_overview(active_model=model_name)
         _record_ingestion(db, ctx.org_id, ov)
 
@@ -593,6 +602,52 @@ def get_ingestion_history(
         }
         for r in rows
     ]
+
+
+@api_router.post("/dataset/remap")
+async def remap_active_dataset(
+    req: RemapDatasetRequest,
+    ctx: TenantContext = Depends(require_roles(["admin", "manager", "analyst"])),
+    db: Session = Depends(get_db),
+):
+    try:
+        engine = get_engine(ctx.org_id)
+        ov = await run_in_threadpool(engine.remap_active_dataset, req.industry, req.manual_mapping)
+        record_audit_log(
+            db,
+            ctx.org_id,
+            ctx.user_id,
+            "dataset.remap",
+            "dataset",
+            str(ov.get("dataset", "")),
+            {"industry": ov.get("industry"), "overrides": len(req.manual_mapping)},
+        )
+        return JSONResponse(content=ov)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
+@api_router.get("/simulator/schema")
+def get_simulator_schema(
+    ctx: TenantContext = Depends(get_current_context),
+):
+    return get_engine(ctx.org_id).get_simulator_schema()
+
+
+@api_router.post("/predict/dynamic")
+def predict_dynamic(
+    req: DynamicPredictRequest,
+    ctx: TenantContext = Depends(get_current_context),
+):
+    import time
+
+    t0 = time.perf_counter()
+    try:
+        res = get_engine(ctx.org_id).predict_dynamic(req.features, model_name=req.model_name)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    metrics_collector.record_inference((time.perf_counter() - t0) * 1000.0)
+    return res
 
 
 @api_router.post("/predict", response_model=PredictionResponse)
@@ -896,16 +951,26 @@ def generate_workflow_for_customer(
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Customer '{customer_id}' not found in organization cohort.")
 
-    raw_row = rec["raw_row"]
-    df_one = engineer_features(pd.DataFrame([raw_row.to_dict()]))
-    X_trans = engine.bundle["preprocessor"].transform(df_one[FEATURES])
-    active_model = engine._resolve_model_name(None)
-    drivers, _ = engine._compute_shap_contributions(active_model, df_one.iloc[0], X_trans)
-    top_driver_texts = [f"{d.label}: {d.value}" for d in drivers[:3]]
+    raw_attrs = rec.get("raw_attributes") or {}
+    if engine.feature_groups and all(c in rec["raw_row"].index for c in FEATURES):
+        df_one = engineer_features(pd.DataFrame([rec["raw_row"].to_dict()]))
+        X_trans = engine.bundle["preprocessor"].transform(df_one[FEATURES])
+        active_model = engine._resolve_model_name(None)
+        drivers, _ = engine._compute_shap_contributions(active_model, df_one.iloc[0], X_trans)
+        top_driver_texts = [f"{d.label}: {d.value}" for d in drivers[:3]]
+    else:
+        top_driver_texts = [f"{k}: {v}" for k, v in list(raw_attrs.items())[:4] if v is not None]
 
     industry = engine.bundle.get("industry", "Telecom")
+    dataset_id = (engine.bundle.get("dataset_profile") or {}).get("dataset_id", "")
+    currency_sym = (engine.bundle.get("currency") or {}).get("symbol", "$")
     agent_out = run_retention_agent_workflow(
-        rec, industry=industry, top_drivers=top_driver_texts, org_id=ctx.org_id
+        rec,
+        industry=industry,
+        top_drivers=top_driver_texts,
+        org_id=ctx.org_id,
+        dataset_id=dataset_id,
+        currency_symbol=currency_sym,
     )
 
     wf = WorkflowApproval(

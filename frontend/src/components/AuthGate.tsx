@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Layers, Loader2, Lock, Sparkles } from 'lucide-react';
+import { motion, useReducedMotion } from 'motion/react';
+import { Layers, Loader2, Lock, ShieldCheck, Sparkles } from 'lucide-react';
 import { api, setStoredToken } from '@/lib/api';
 import type { AuthUser } from '@/lib/types';
 
@@ -11,6 +12,7 @@ interface Props {
 }
 
 export default function AuthGate({ onAuthenticated, sessionMessage }: Props) {
+  const prefersReduced = useReducedMotion();
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -22,6 +24,7 @@ export default function AuthGate({ onAuthenticated, sessionMessage }: Props) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     setLoading(true);
     setError('');
     try {
@@ -45,6 +48,7 @@ export default function AuthGate({ onAuthenticated, sessionMessage }: Props) {
   };
 
   const handleDemoSignIn = async () => {
+    if (loading) return;
     setLoading(true);
     setError('');
     try {
@@ -59,69 +63,111 @@ export default function AuthGate({ onAuthenticated, sessionMessage }: Props) {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-950 via-indigo-950 to-slate-900 p-4">
-      <div className="max-w-md w-full bg-white rounded-2xl shadow-2xl border border-indigo-500/20 p-7 space-y-5">
+    <div className="min-h-screen flex items-center justify-center bg-slate-950 text-slate-100 p-4 relative overflow-hidden">
+      <div
+        className="pointer-events-none absolute inset-0 opacity-[0.06]"
+        style={{
+          backgroundImage:
+            'linear-gradient(to right, #94a3b8 1px, transparent 1px), linear-gradient(to bottom, #94a3b8 1px, transparent 1px)',
+          backgroundSize: '36px 36px',
+        }}
+      />
+      <div className="pointer-events-none absolute -top-32 left-1/2 -translate-x-1/2 w-[520px] h-[520px] rounded-full bg-indigo-600/20 blur-3xl" />
+
+      <motion.div
+        initial={prefersReduced ? false : { opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+        className="relative z-10 max-w-md w-full bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-2xl shadow-2xl border border-slate-200/80 dark:border-slate-800 p-7 space-y-5"
+      >
         <div className="text-center space-y-1.5">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 text-xs font-bold">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/60 text-xs font-semibold">
             <Layers className="w-3.5 h-3.5" /> RetentionIQ Enterprise
           </div>
-          <h1 className="text-xl font-extrabold text-slate-900">
+          <h1 className="text-xl font-bold tracking-tight">
             {mode === 'login' ? 'Sign in to Your Workspace' : 'Create Organization Workspace'}
           </h1>
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-500 dark:text-slate-400">
             Tenant-isolated AI customer retention &amp; revenue intelligence
           </p>
         </div>
 
+        {/* Mode switcher */}
+        <div className="grid grid-cols-2 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 text-xs font-semibold">
+          {(['login', 'register'] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => {
+                setMode(m);
+                setError('');
+              }}
+              className={`py-2 rounded-lg transition cursor-pointer ${
+                mode === m
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              {m === 'login' ? 'Sign In' : 'Create Organization'}
+            </button>
+          ))}
+        </div>
+
         {sessionMessage && (
-          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs">
+          <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-200 text-xs">
             {sessionMessage}
           </div>
         )}
         {error && (
-          <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs">
+          <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/60 text-rose-800 dark:text-rose-200 text-xs">
             {error}
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-3 text-xs">
+        <form onSubmit={handleSubmit} className="space-y-3.5 text-xs">
           {mode === 'register' && (
             <>
               <div>
-                <label className="font-semibold text-slate-700 block mb-1">Full Name</label>
+                <label className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">
+                  Full Name
+                </label>
                 <input
                   type="text"
                   required
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2"
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   placeholder="Alex Rivera"
                 />
               </div>
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
-                  <label className="font-semibold text-slate-700 block mb-1">Organization</label>
+                  <label className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">
+                    Organization
+                  </label>
                   <input
                     type="text"
                     required
                     value={orgName}
                     onChange={(e) => setOrgName(e.target.value)}
-                    className="w-full rounded-xl border border-slate-300 px-3 py-2"
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     placeholder="Acme Corp"
                   />
                 </div>
                 <div>
-                  <label className="font-semibold text-slate-700 block mb-1">Industry</label>
+                  <label className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">
+                    Industry
+                  </label>
                   <select
                     value={industry}
                     onChange={(e) => setIndustry(e.target.value)}
-                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 bg-white"
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   >
-                    {['Telecom', 'SaaS', 'E-commerce', 'Banking', 'EdTech'].map((ind) => (
-                      <option key={ind} value={ind}>
-                        {ind}
-                      </option>
-                    ))}
+                    <option value="Telecom">Telecom</option>
+                    <option value="SaaS">SaaS</option>
+                    <option value="E-commerce">E-commerce</option>
+                    <option value="Banking">Banking</option>
+                    <option value="EdTech">EdTech</option>
                   </select>
                 </div>
               </div>
@@ -129,64 +175,59 @@ export default function AuthGate({ onAuthenticated, sessionMessage }: Props) {
           )}
 
           <div>
-            <label className="font-semibold text-slate-700 block mb-1">Work Email</label>
+            <label className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">
+              Work Email
+            </label>
             <input
               type="email"
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              className="w-full rounded-xl border border-slate-300 px-3 py-2"
-              placeholder="manager@company.com"
+              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              placeholder="name@company.com"
             />
           </div>
 
           <div>
-            <label className="font-semibold text-slate-700 block mb-1">Password</label>
+            <label className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">
+              Password
+            </label>
             <input
               type="password"
               required
               minLength={8}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="w-full rounded-xl border border-slate-300 px-3 py-2"
-              placeholder="••••••••"
+              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              placeholder="Minimum 8 characters"
             />
           </div>
 
           <button
             type="submit"
             disabled={loading}
-            className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold flex items-center justify-center gap-2 cursor-pointer"
+            className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 active:scale-[0.99] disabled:opacity-60 text-white font-semibold flex items-center justify-center gap-2 transition cursor-pointer"
           >
-            {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-3.5 h-3.5" />}
-            {mode === 'login' ? 'Sign In' : 'Create Workspace'}
+            {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
+            {mode === 'login' ? 'Sign In to Workspace' : 'Create Workspace & Sign In'}
           </button>
         </form>
 
-        <div className="pt-2 border-t border-slate-100 space-y-2.5">
+        <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
           <button
             type="button"
             disabled={loading}
             onClick={handleDemoSignIn}
-            className="w-full py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+            className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-semibold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
           >
-            <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-            Demo Enterprise Admin Sign-In
+            <Sparkles className="w-3.5 h-3.5 text-indigo-500" /> Quick Demo Admin Sign-In
           </button>
-
-          <div className="text-center text-xs text-slate-500">
-            {mode === 'login' ? (
-              <button type="button" onClick={() => setMode('register')} className="text-indigo-600 font-semibold hover:underline cursor-pointer">
-                New organization? Register workspace
-              </button>
-            ) : (
-              <button type="button" onClick={() => setMode('login')} className="text-indigo-600 font-semibold hover:underline cursor-pointer">
-                Already have an account? Sign in
-              </button>
-            )}
+          <div className="flex items-center justify-center gap-1.5 text-[11px] text-slate-400">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+            <span>JWT Session &bull; Organization-Scoped RBAC</span>
           </div>
         </div>
-      </div>
+      </motion.div>
     </div>
   );
 }

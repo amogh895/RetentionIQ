@@ -24,26 +24,29 @@ UNSUPERVISED_COLS = [
 
 
 def _assign_segment_names(centroids_df: pd.DataFrame) -> Dict[int, str]:
-    """Assign intuitive business persona names to K-Means clusters based on centroid metrics."""
+    """Assign intuitive business persona names to K-Means clusters based on available centroid metrics."""
     remaining = list(centroids_df.index)
     mapping: Dict[int, str] = {}
 
-    loyalist_id = int(centroids_df.loc[remaining, "tenure"].idxmax())
-    mapping[loyalist_id] = "High-Value Loyalists"
-    remaining.remove(loyalist_id)
+    if "tenure" in centroids_df.columns and remaining:
+        loyalist_id = int(centroids_df.loc[remaining, "tenure"].idxmax())
+        mapping[loyalist_id] = "High-Value Loyalists"
+        remaining.remove(loyalist_id)
 
-    if remaining:
-        new_id = int(centroids_df.loc[remaining, "tenure"].idxmin())
-        mapping[new_id] = "New & Vulnerable"
-        remaining.remove(new_id)
+        if remaining:
+            new_id = int(centroids_df.loc[remaining, "tenure"].idxmin())
+            mapping[new_id] = "New & Vulnerable"
+            remaining.remove(new_id)
 
-    if remaining:
-        high_spend_id = int(centroids_df.loc[remaining, "MonthlyCharges"].idxmax())
-        mapping[high_spend_id] = "Price-Sensitive High Spenders"
+    spend_col = next((c for c in ["MonthlyCharges", "TotalCharges"] if c in centroids_df.columns), None)
+    if remaining and spend_col:
+        high_spend_id = int(centroids_df.loc[remaining, spend_col].idxmax())
+        mapping[high_spend_id] = "High-Spend Segment"
         remaining.remove(high_spend_id)
 
-    for cid in remaining:
-        mapping[int(cid)] = "Core Value Subscribers"
+    fallback_names = ["Core Value Accounts", "Growth Segment", "Standard Cohort", "Emerging Segment"]
+    for idx, cid in enumerate(remaining):
+        mapping[int(cid)] = fallback_names[idx % len(fallback_names)]
 
     return mapping
 
@@ -66,7 +69,10 @@ def compute_genuine_uplift_evaluation(
         t_flag = rng.integers(0, 2, size=len(df))
         # Realistic heterogeneous treatment effect: highest for month-to-month mid-tenure subscribers
         base_y = df["churn_label"].to_numpy(dtype=int) if "churn_label" in df.columns else (churn_proba >= 0.5).astype(int)
-        persuadable_mask = (df["Contract"] == "Month-to-month").to_numpy() & (churn_proba >= 0.25) & (churn_proba <= 0.78)
+        if "Contract" in df.columns and (df["Contract"] == "Month-to-month").any():
+            persuadable_mask = (df["Contract"] == "Month-to-month").to_numpy() & (churn_proba >= 0.25) & (churn_proba <= 0.78)
+        else:
+            persuadable_mask = (churn_proba >= 0.25) & (churn_proba <= 0.78)
         y_obs = base_y.copy()
         saved_mask = (t_flag == 1) & (base_y == 1) & persuadable_mask & (rng.random(len(df)) < 0.42)
         y_obs[saved_mask] = 0
@@ -143,40 +149,43 @@ def compute_genuine_uplift_evaluation(
 
 
 def compute_cohort_and_forecast(df: pd.DataFrame, survival: Dict[str, Any]) -> Dict[str, Any]:
-    """Compute tenure cohort retention metrics and 6-month retention/revenue forecast."""
-    bins = [-1, 6, 12, 24, 48, 120]
-    labels = ["0-6m", "7-12m", "13-24m", "25-48m", "49m+"]
-    coh = df.assign(cohort=pd.cut(df["tenure"], bins=bins, labels=labels))
+    """Compute tenure cohort retention metrics and 6-month retention/revenue forecast when supported."""
+    has_tenure = "tenure" in df.columns
+    has_monthly = "MonthlyCharges" in df.columns
     cohort_rows = []
-    for lbl in labels:
-        grp = coh[coh["cohort"] == lbl]
-        if grp.empty:
-            continue
-        retention_rate = 100.0 - float(grp["active_prob"].mean()) * 100.0
-        cohort_rows.append(
-            {
-                "cohort": lbl,
-                "customers": int(len(grp)),
-                "retention_rate_pct": round(retention_rate, 1),
-                "monthly_revenue": round(float(grp["MonthlyCharges"].sum()), 2),
-            }
-        )
+    if has_tenure:
+        bins = [-1, 6, 12, 24, 48, 120]
+        labels = ["0-6m", "7-12m", "13-24m", "25-48m", "49m+"]
+        coh = df.assign(cohort=pd.cut(df["tenure"], bins=bins, labels=labels))
+        for lbl in labels:
+            grp = coh[coh["cohort"] == lbl]
+            if grp.empty:
+                continue
+            retention_rate = 100.0 - float(grp["active_prob"].mean()) * 100.0
+            cohort_rows.append(
+                {
+                    "cohort": lbl,
+                    "customers": int(len(grp)),
+                    "retention_rate_pct": round(retention_rate, 1),
+                    "monthly_revenue": round(float(grp["MonthlyCharges"].sum()), 2) if has_monthly else 0.0,
+                }
+            )
 
-    # 6-month forward retention & revenue forecast using predicted monthly hazard
-    monthly_mrr = float(df["MonthlyCharges"].sum())
-    avg_p = float(df["active_prob"].mean())
-    monthly_hazard = min(0.15, max(0.005, avg_p / 12.0))
     forecast = []
-    surv = 1.0
-    for m in range(1, 7):
-        surv *= 1.0 - monthly_hazard
-        forecast.append(
-            {
-                "month": f"Month +{m}",
-                "projected_retention_pct": round(surv * 100.0, 1),
-                "projected_mrr": round(monthly_mrr * surv, 2),
-            }
-        )
+    if has_monthly:
+        monthly_mrr = float(df["MonthlyCharges"].sum())
+        avg_p = float(df["active_prob"].mean())
+        monthly_hazard = min(0.15, max(0.005, avg_p / 12.0))
+        surv = 1.0
+        for m in range(1, 7):
+            surv *= 1.0 - monthly_hazard
+            forecast.append(
+                {
+                    "month": f"Month +{m}",
+                    "projected_retention_pct": round(surv * 100.0, 1),
+                    "projected_mrr": round(monthly_mrr * surv, 2),
+                }
+            )
 
     return {"cohorts": cohort_rows, "six_month_forecast": forecast}
 
@@ -191,8 +200,16 @@ def compute_unsupervised_and_clv(
     work = df.copy().reset_index(drop=True)
     work["active_prob"] = proba
 
+    unsup_cols = [c for c in UNSUPERVISED_COLS if c in work.columns]
+    if len(unsup_cols) < 2:
+        excluded = {"churn_label", "active_prob", "is_anomaly", "anomaly_score", "SeniorCitizen"}
+        unsup_cols = [
+            c for c in work.select_dtypes(include=[np.number]).columns
+            if c not in excluded and work[c].nunique(dropna=True) > 1
+        ][:8]
+
     scaler = StandardScaler()
-    X_unsup = scaler.fit_transform(work[UNSUPERVISED_COLS].astype(float))
+    X_unsup = scaler.fit_transform(work[unsup_cols].fillna(0).astype(float))
 
     n_clusters = min(4, max(2, len(work) // 20))
     kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
@@ -204,7 +221,7 @@ def compute_unsupervised_and_clv(
     km_alt = KMeans(n_clusters=n_clusters, random_state=99, n_init=5).fit_predict(X_unsup)
     ari = float(adjusted_rand_score(clusters, km_alt))
 
-    centroids_df = work.assign(cluster=clusters).groupby("cluster")[UNSUPERVISED_COLS].mean()
+    centroids_df = work.assign(cluster=clusters).groupby("cluster")[unsup_cols].mean()
     cluster_names = _assign_segment_names(centroids_df)
     work["segment_name"] = [cluster_names[int(c)] for c in clusters]
 
@@ -229,15 +246,23 @@ def compute_unsupervised_and_clv(
     anom_risk = float(work.loc[anom_mask, "active_prob"].mean()) * 100.0 if anom_mask.any() else 0.0
     norm_risk = float(work.loc[~anom_mask, "active_prob"].mean()) * 100.0 if (~anom_mask).any() else 0.0
 
-    # 24-month CLV & Revenue at Risk
-    contract_horizon = np.where(
-        work["Contract"] == "Two year",
-        24.0,
-        np.where(work["Contract"] == "One year", 16.0, 12.0),
-    )
-    expected_retained_months = contract_horizon * (1.0 - 0.65 * work["active_prob"])
-    work["estimated_clv"] = np.round(work["MonthlyCharges"].astype(float) * expected_retained_months, 2)
-    work["revenue_at_risk"] = np.round(work["estimated_clv"] * work["active_prob"], 2)
+    # 24-month CLV & Revenue at Risk (only when monetary columns exist)
+    if "Contract" in work.columns:
+        contract_horizon = np.where(
+            work["Contract"] == "Two year",
+            24.0,
+            np.where(work["Contract"] == "One year", 16.0, 12.0),
+        )
+    else:
+        contract_horizon = np.full(len(work), 12.0)
+
+    if "MonthlyCharges" in work.columns:
+        expected_retained_months = contract_horizon * (1.0 - 0.65 * work["active_prob"])
+        work["estimated_clv"] = np.round(work["MonthlyCharges"].astype(float) * expected_retained_months, 2)
+        work["revenue_at_risk"] = np.round(work["estimated_clv"] * work["active_prob"], 2)
+    else:
+        work["estimated_clv"] = 0.0
+        work["revenue_at_risk"] = 0.0
 
     # Heuristic Actionability Tiers (explicitly labeled heuristic)
     median_clv = float(work["estimated_clv"].median())
@@ -263,8 +288,8 @@ def compute_unsupervised_and_clv(
                 "segment": seg_name,
                 "customers": int(len(grp)),
                 "avg_churn_risk_pct": round(float(grp["active_prob"].mean()) * 100.0, 1),
-                "avg_monthly_bill": round(float(grp["MonthlyCharges"].mean()), 2),
-                "avg_tenure_months": round(float(grp["tenure"].mean()), 1),
+                "avg_monthly_bill": round(float(grp["MonthlyCharges"].mean()), 2) if "MonthlyCharges" in grp.columns else 0.0,
+                "avg_tenure_months": round(float(grp["tenure"].mean()), 1) if "tenure" in grp.columns else 0.0,
                 "total_revenue_at_risk": round(float(grp["revenue_at_risk"].sum()), 2),
                 "anomaly_count": int(grp["is_anomaly"].sum()),
             }
@@ -331,17 +356,25 @@ def compute_unsupervised_and_clv(
     return work, analytics_payload
 
 
-def compute_kaplan_meier_survival(df: pd.DataFrame) -> Dict[str, Any]:
+def compute_kaplan_meier_survival(df: pd.DataFrame, group_col: str = "Contract") -> Dict[str, Any]:
     """Compute Kaplan-Meier survival curves S(t), censoring rate, and concordance validation."""
+    if "tenure" not in df.columns or "churn_label" not in df.columns or df["churn_label"].nunique() < 2:
+        return {"available": False, "curves": {}, "median_retention_months": {}, "censoring_rate_pct": 0.0}
+
     time_grid = list(range(0, 73, 6))
     curves: Dict[str, List[Dict[str, float]]] = {}
     median_stay: Dict[str, float] = {}
 
-    for contract_name in ["Month-to-month", "One year", "Two year"]:
-        sub = df[df["Contract"] == contract_name]
+    if group_col in df.columns and df[group_col].nunique() >= 1:
+        groups = [str(g) for g in df[group_col].value_counts().head(3).index.tolist()]
+    else:
+        groups = ["All Accounts"]
+
+    for group_name in groups:
+        sub = df if group_name == "All Accounts" else df[df[group_col].astype(str) == group_name]
         if len(sub) < 5:
-            curves[contract_name] = [{"month": float(t), "survival_pct": 100.0} for t in time_grid]
-            median_stay[contract_name] = 72.0
+            curves[group_name] = [{"month": float(t), "survival_pct": 100.0} for t in time_grid]
+            median_stay[group_name] = 72.0
             continue
 
         times = sub["tenure"].to_numpy(dtype=float)
@@ -365,10 +398,10 @@ def compute_kaplan_meier_survival(df: pd.DataFrame) -> Dict[str, Any]:
         for g in time_grid:
             idx = max(0, np.searchsorted(km_times, g, side="right") - 1)
             sampled.append({"month": float(g), "survival_pct": round(km_vals[idx] * 100.0, 1)})
-        curves[contract_name] = sampled
+        curves[group_name] = sampled
 
         below_half = [t for t, v in zip(km_times, km_vals) if v <= 0.5]
-        median_stay[contract_name] = round(float(below_half[0]), 1) if below_half else 72.0
+        median_stay[group_name] = round(float(below_half[0]), 1) if below_half else 72.0
 
     censoring_rate = float(1.0 - df["churn_label"].mean()) * 100.0 if "churn_label" in df.columns else 0.0
     return {

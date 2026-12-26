@@ -33,6 +33,12 @@ from xgboost import XGBClassifier
 
 from backend.adapters import SUPPORTED_INDUSTRIES, adapt_industry_dataframe, generate_industry_sample_csv
 from backend.analytics_engine import compute_unsupervised_and_clv
+from backend.dataset_profiler import (
+    build_dataset_profile,
+    clean_numeric_series,
+    make_dataset_id,
+    validate_target_column,
+)
 from backend.config import (
     ARTIFACTS_DIR,
     BUNDLE_PATH,
@@ -240,21 +246,26 @@ def _select_best_model(test_eval: Dict[str, Dict[str, Any]]) -> str:
 
 
 def _build_feature_group_map(preprocessor: ColumnTransformer) -> List[Tuple[str, List[int]]]:
-    """Map transformed feature matrix column indices back to original feature names."""
+    """Map transformed feature matrix column indices back to original feature names dynamically."""
     groups: List[Tuple[str, List[int]]] = []
     idx = 0
-    for feat in NUM_FEATURES:
-        groups.append((feat, [idx]))
-        idx += 1
-
-    ohe: OneHotEncoder = preprocessor.named_transformers_["cat"]
-    for i, feat in enumerate(CAT_FEATURES):
-        n_cats = len(ohe.categories_[i])
-        has_drop = ohe.drop_idx_ is not None and ohe.drop_idx_[i] is not None
-        width = n_cats - (1 if has_drop else 0)
-        col_indices = list(range(idx, idx + width))
-        groups.append((feat, col_indices))
-        idx += width
+    for name, trans, cols in getattr(preprocessor, "transformers_", []):
+        if trans == "drop" or not cols:
+            continue
+        if name == "num":
+            for feat in cols:
+                groups.append((str(feat), [idx]))
+                idx += 1
+        elif name == "cat" and hasattr(trans, "categories_"):
+            for i, feat in enumerate(cols):
+                if i >= len(trans.categories_):
+                    break
+                n_cats = len(trans.categories_[i])
+                has_drop = getattr(trans, "drop_idx_", None) is not None and trans.drop_idx_[i] is not None
+                width = n_cats - (1 if has_drop else 0)
+                col_indices = list(range(idx, idx + width))
+                groups.append((str(feat), col_indices))
+                idx += width
     return groups
 
 
@@ -295,11 +306,44 @@ class RetentionIQEngine:
             return BUNDLE_PATH
         return ARTIFACTS_DIR / f"retentioniq_org_{self.org_id}.joblib"
 
+    def _empty_bundle(self, industry: str = "Telecom") -> Dict[str, Any]:
+        return {
+            "is_empty": True,
+            "is_custom_dataset": False,
+            "has_ground_truth": False,
+            "dataset_name": "No Dataset Uploaded",
+            "industry": industry,
+            "currency": {"code": "USD", "symbol": "$"},
+            "data_quality": {"industry": industry, "currency": {"code": "USD", "symbol": "$"}, "clean_rows": 0},
+            "holdout_df": pd.DataFrame(columns=["customerID", "pred_proba", "segment_name", "revenue_at_risk"]),
+            "models": {},
+            "best_model": "Awaiting Data",
+            "best_model_accuracy_pct": 0.0,
+            "test_evaluations": {},
+            "analytics": {
+                "segments": [],
+                "cluster_scatter": [],
+                "anomaly_summary": {"total_anomalies": 0, "anomaly_rate_pct": 0.0, "avg_anomaly_churn_pct": 0.0},
+                "clv_summary": {"total_clv": 0.0, "total_revenue_at_risk": 0.0, "avg_clv": 0.0, "high_value_at_risk_count": 0},
+                "uplift_summary": [],
+                "survival_curves": {"curves": {}, "median_retention_months": {}},
+                "cohort_retention": [],
+                "six_month_forecast": [],
+            },
+        }
+
     def _load_or_train_default(self) -> None:
         ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
         path = self._org_bundle_path()
         if path.exists():
             self.bundle = joblib.load(path)
+        elif self.org_id > 1:
+            self.bundle = self._empty_bundle(industry="Telecom")
+            self.baseline_holdout_df = None
+            self.baseline_probs = None
+            self.feature_groups = []
+            self.explainers = {}
+            return
         elif BUNDLE_PATH.exists():
             self.bundle = joblib.load(BUNDLE_PATH)
         else:
@@ -552,98 +596,441 @@ class RetentionIQEngine:
         self,
         df_raw: pd.DataFrame,
         filename: str,
-        industry: str = "Telecom",
+        industry: str = "Auto",
         retrain_mode: str = "evaluate_only",
+        manual_mapping: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """Adapt industry columns, clean records, and score or run controlled challenger retraining.
+        """Profile any uploaded CSV dynamically, preserve raw columns, and run compatible ML/analytics."""
+        raw_df = df_raw.drop_duplicates().reset_index(drop=True)
+        dataset_id = make_dataset_id(filename, len(raw_df), list(raw_df.columns))
+        profile = build_dataset_profile(
+            raw_df,
+            dataset_id=dataset_id,
+            org_id=self.org_id,
+            filename=filename,
+            explicit_industry=industry,
+            manual_mapping=manual_mapping,
+        )
+        resolved_industry = profile["industry"]
 
-        retrain_mode:
-          - 'evaluate_only': Never overwrite production champion models; score & monitor drift only.
-          - 'propose_challenger': Train candidate challenger models for review/promotion (requires labeled data).
-          - 'promote_if_approved': Train and promote new champion (admin/manager action).
-        """
-        df_adapted, quality = adapt_industry_dataframe(df_raw, industry=industry)
-        has_target = ("Churn" in df_adapted.columns) or ("churn_label" in df_adapted.columns)
+        # Full Telco schema with valid churn target uses the full Telco pipeline
+        is_full_telco = all(c in raw_df.columns for c in REQUIRED_INPUT_COLS)
+        if is_full_telco and profile["has_valid_target"]:
+            df_adapted, quality = adapt_industry_dataframe(raw_df, industry=resolved_industry)
+            if retrain_mode in {"propose_challenger", "promote_if_approved"}:
+                new_bundle = self._train_bundle_from_df(
+                    df_adapted,
+                    dataset_name=filename,
+                    industry=resolved_industry,
+                    quality_report=quality,
+                    is_custom=True,
+                    use_cached_cv=False,
+                )
+                new_bundle["dataset_profile"] = profile
+                new_bundle["raw_columns"] = list(raw_df.columns)
+                run_id = log_training_to_mlflow(
+                    org_id=self.org_id,
+                    industry=resolved_industry,
+                    champion_model=new_bundle["best_model"],
+                    test_evaluations=new_bundle["test_evaluations"],
+                    sample_size=new_bundle["total_dataset_rows"],
+                )
+                new_bundle["mlflow_run_id"] = run_id
+                if retrain_mode == "propose_challenger":
+                    self.challenger_bundle = new_bundle
+                    self.bundle["dataset_profile"] = profile
+                    self.bundle["data_quality"] = quality
+                else:
+                    self.bundle = new_bundle
+                    self.challenger_bundle = None
+                    self.feature_groups = _build_feature_group_map(self.bundle["preprocessor"])
+                    self._init_explainers()
+                    joblib.dump(self.bundle, self._org_bundle_path(), compress=3)
+                return self.get_overview()
 
-        if has_target and retrain_mode in {"propose_challenger", "promote_if_approved"}:
-            new_bundle = self._train_bundle_from_df(
-                df_adapted,
-                dataset_name=filename,
-                industry=industry,
-                quality_report=quality,
-                is_custom=True,
-                use_cached_cv=False,
-            )
-            run_id = log_training_to_mlflow(
-                org_id=self.org_id,
-                industry=industry,
-                champion_model=new_bundle["best_model"],
-                test_evaluations=new_bundle["test_evaluations"],
-                sample_size=new_bundle["total_dataset_rows"],
-            )
-            new_bundle["mlflow_run_id"] = run_id
-
-            if retrain_mode == "propose_challenger":
-                self.challenger_bundle = new_bundle
-                # Keep existing champion models active while exposing challenger metrics & cohort
-                self.bundle["data_quality"] = quality
-                self.bundle["challenger_summary"] = {
-                    "dataset": filename,
-                    "industry": industry,
-                    "best_model": new_bundle["best_model"],
-                    "metrics": new_bundle["test_evaluations"].get(new_bundle["best_model"], {}),
-                    "mlflow_run_id": run_id,
-                }
-            else:
-                self.bundle = new_bundle
-                self.challenger_bundle = None
-                self.feature_groups = _build_feature_group_map(self.bundle["preprocessor"])
-                self._init_explainers()
-                joblib.dump(self.bundle, self._org_bundle_path(), compress=3)
+        # General dataset-driven ingestion (E-commerce, Banking, EdTech, SaaS, Unknown, or Unlabeled)
+        work = raw_df.copy()
+        mapping = profile["feature_mapping"]
+        cust_col = profile.get("customer_identifier")
+        if cust_col and cust_col in work.columns:
+            work["customerID"] = work[cust_col].astype(str)
         else:
-            df = engineer_features(df_adapted)
-            X_trans = self.bundle["preprocessor"].transform(df[FEATURES])
-            scored_df = df.copy().reset_index(drop=True)
-            for name, clf in self.bundle["models"].items():
-                scored_df[f"prob_{name}"] = clf.predict_proba(X_trans)[:, 1]
-            best_model = self._resolve_model_name(None)
-            scored_df["pred_proba"] = scored_df[f"prob_{best_model}"]
-            if "churn_label" not in scored_df.columns:
-                scored_df["churn_label"] = (scored_df["pred_proba"] >= 0.5).astype(int)
-            scored_df, analytics_payload = compute_unsupervised_and_clv(
-                scored_df,
-                X_trans,
-                scored_df["pred_proba"].to_numpy(dtype=float),
-                is_custom=True,
-            )
-            scored_df = scored_df.sort_values("pred_proba", ascending=False).reset_index(drop=True)
-            n_deciles = min(10, len(scored_df))
-            scored_df["decile"] = pd.qcut(
-                scored_df.index, q=n_deciles, labels=[f"D{i}" for i in range(1, n_deciles + 1)]
-            ).astype(str)
+            work["customerID"] = [f"CUST-{i + 1:05d}" for i in range(len(work))]
 
-            self.bundle = {
-                **self.bundle,
-                "dataset_name": f"{filename} ({industry} — Champion Scored)",
-                "industry": industry,
-                "data_quality": quality,
-                "is_custom_dataset": True,
-                "has_ground_truth": bool(has_target),
-                "analytics": analytics_payload,
-                "holdout_df": scored_df,
-                "total_dataset_rows": int(len(scored_df)),
-                "test_rows": int(len(scored_df)),
-                "baseline_churn_rate": float(scored_df["churn_label"].mean()) if has_target else float(scored_df["pred_proba"].mean()),
-                "test_churn_rate": float(scored_df["churn_label"].mean()) if has_target else float(scored_df["pred_proba"].mean()),
-                "total_churners": int(scored_df["churn_label"].sum()),
-                "statistical_tests": compute_statistical_tests(scored_df),
-                "decile_lift_summary": compute_decile_summary(
-                    scored_df["churn_label"].to_numpy() if has_target else scored_df["pred_proba"].to_numpy(),
-                    scored_df["pred_proba"].to_numpy(),
-                ),
+        mon_rec_col = mapping.get("monetary_recurring", {}).get("source_column")
+        mon_tot_col = mapping.get("monetary_total", {}).get("source_column")
+        ten_col = mapping.get("tenure_months", {}).get("source_column")
+        tier_col = mapping.get("tier_or_contract", {}).get("source_column")
+
+        if ten_col and ten_col in work.columns:
+            if profile["column_types"].get(ten_col) == "date":
+                dt_start = pd.to_datetime(work[ten_col], errors="coerce")
+                ref_dt = (
+                    pd.to_datetime(work["last_purchase_date"], errors="coerce").fillna(dt_start.max())
+                    if "last_purchase_date" in work.columns
+                    else pd.Timestamp.now()
+                )
+                work["tenure"] = ((ref_dt - dt_start).dt.days / 30.0).round().fillna(1).clip(1, 240).astype(int)
+            else:
+                work["tenure"] = pd.to_numeric(work[ten_col], errors="coerce").fillna(1).clip(0, 240).astype(int)
+
+        if mon_rec_col and mon_rec_col in work.columns:
+            work["MonthlyCharges"] = clean_numeric_series(work[mon_rec_col]).fillna(0.0)
+        if mon_tot_col and mon_tot_col in work.columns:
+            work["TotalCharges"] = clean_numeric_series(work[mon_tot_col]).fillna(0.0)
+            if "MonthlyCharges" not in work.columns:
+                denom = work["tenure"].clip(lower=1) if "tenure" in work.columns else 1.0
+                work["MonthlyCharges"] = np.round(work["TotalCharges"] / denom, 2)
+        if tier_col and tier_col in work.columns:
+            work["Contract"] = work[tier_col].astype(str)
+
+        num_cols = [c for c in profile["numeric_columns"] if c in work.columns and c != profile.get("target_column")]
+        cat_cols = [c for c in profile["categorical_driver_columns"] if c in work.columns and c != profile.get("target_column")]
+
+        X_frame = pd.DataFrame(index=work.index)
+        for c in num_cols:
+            X_frame[c] = clean_numeric_series(work[c]).fillna(0.0)
+        for c in cat_cols:
+            X_frame[c] = work[c].fillna("Missing").astype(str)
+
+        if X_frame.shape[1] == 0:
+            X_frame["_row_index"] = np.arange(len(work), dtype=float)
+            num_cols = ["_row_index"]
+
+        dyn_pre = ColumnTransformer(
+            transformers=[
+                ("num", StandardScaler(), num_cols) if num_cols else ("num", "drop", []),
+                ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), cat_cols) if cat_cols else ("cat", "drop", []),
+            ],
+            remainder="drop",
+        )
+        X_trans = dyn_pre.fit_transform(X_frame)
+
+        has_target = bool(profile["has_valid_target"])
+        target_col = profile.get("target_column")
+        models: Dict[str, Any] = {}
+        test_eval: Dict[str, Dict[str, float]] = {}
+        best_model = "Unsupervised Behavioral Engine"
+
+        if has_target and target_col:
+            _, y_series, _ = validate_target_column(work, target_col)
+            y = y_series.to_numpy(dtype=int)  # type: ignore[union-attr]
+            work["churn_label"] = y
+            idx_train, idx_test = train_test_split(np.arange(len(work)), test_size=0.25, stratify=y, random_state=42)
+            X_tr, X_te = X_trans[idx_train], X_trans[idx_test]
+            y_tr, y_te = y[idx_train], y[idx_test]
+
+            candidates = {
+                "Logistic Regression": LogisticRegression(C=1.0, max_iter=500, class_weight="balanced", random_state=42),
+                "Random Forest": RandomForestClassifier(n_estimators=120, max_depth=8, class_weight="balanced", random_state=42, n_jobs=1),
+                "XGBoost": XGBClassifier(n_estimators=100, max_depth=4, learning_rate=0.08, eval_metric="logloss", random_state=42, n_jobs=1),
+                "LightGBM": LGBMClassifier(n_estimators=100, learning_rate=0.08, class_weight="balanced", random_state=42, n_jobs=1, verbose=-1),
+            }
+            for m_name, clf in candidates.items():
+                clf.fit(X_tr, y_tr)
+                models[m_name] = clf
+                p_te = clf.predict_proba(X_te)[:, 1]
+                p_all = clf.predict_proba(X_trans)[:, 1]
+                work[f"prob_{m_name}"] = p_all
+                test_eval[m_name] = {
+                    "roc_auc": round(float(roc_auc_score(y_te, p_te)), 4),
+                    "pr_auc": round(float(average_precision_score(y_te, p_te)), 4),
+                    "brier_score": round(float(brier_score_loss(y_te, p_te)), 4),
+                    "balanced_accuracy": round(float(balanced_accuracy_score(y_te, (p_te >= 0.5).astype(int))), 4),
+                }
+            best_model = max(test_eval.keys(), key=lambda k: (test_eval[k]["roc_auc"], -test_eval[k]["brier_score"]))
+            work["pred_proba"] = work[f"prob_{best_model}"]
+        else:
+            rec_col = mapping.get("recency_days", {}).get("source_column")
+            if rec_col and rec_col in work.columns:
+                rec_vals = pd.to_numeric(work[rec_col], errors="coerce").fillna(0.0)
+                max_rec = max(float(rec_vals.quantile(0.95)), 1.0)
+                behav_score = np.clip(rec_vals / max_rec, 0.05, 0.95).to_numpy(dtype=float)
+            else:
+                behav_score = np.full(len(work), 0.25, dtype=float)
+            work["pred_proba"] = np.round(behav_score, 4)
+            work["churn_label"] = 0
+
+        scored_df, analytics_payload = compute_unsupervised_and_clv(
+            work,
+            X_trans,
+            work["pred_proba"].to_numpy(dtype=float),
+            is_custom=True,
+        )
+        scored_df = scored_df.sort_values("pred_proba", ascending=False).reset_index(drop=True)
+        n_deciles = min(10, max(1, len(scored_df)))
+        scored_df["decile"] = pd.qcut(
+            scored_df.index, q=n_deciles, labels=[f"D{i}" for i in range(1, n_deciles + 1)], duplicates="drop"
+        ).astype(str)
+
+        # Build dynamic simulator field descriptors strictly from actual uploaded columns
+        feature_schema: List[Dict[str, Any]] = []
+        for c in num_cols:
+            vals = X_frame[c].dropna().astype(float)
+            if vals.empty:
+                continue
+            mn = float(vals.quantile(0.01))
+            mx = float(vals.quantile(0.99))
+            if mx <= mn:
+                mn = float(vals.min())
+                mx = float(vals.max()) if float(vals.max()) > mn else mn + 1.0
+            med = float(vals.median())
+            is_int_like = bool(np.all(np.isclose(vals.head(50), np.round(vals.head(50)))))
+            step = 1.0 if is_int_like and (mx - mn) >= 5 else round(max((mx - mn) / 100.0, 0.01), 2)
+            col_type = profile["column_types"].get(c, "numeric")
+            feature_schema.append(
+                {
+                    "name": c,
+                    "label": c.replace("_", " ").title(),
+                    "type": "monetary" if col_type == "monetary" else "numeric",
+                    "min": round(mn, 2),
+                    "max": round(mx, 2),
+                    "step": step,
+                    "default": round(med, 2),
+                }
+            )
+        for c in cat_cols:
+            opts = sorted(str(v) for v in X_frame[c].dropna().unique().tolist())[:30]
+            if not opts:
+                continue
+            mode_val = str(X_frame[c].mode().iloc[0]) if not X_frame[c].mode().empty else opts[0]
+            feature_schema.append(
+                {
+                    "name": c,
+                    "label": c.replace("_", " ").title(),
+                    "type": "categorical",
+                    "options": opts,
+                    "default": mode_val,
+                }
+            )
+
+        self.bundle = {
+            "is_empty": False,
+            "is_custom_dataset": True,
+            "has_ground_truth": has_target,
+            "dataset_name": filename,
+            "industry": resolved_industry,
+            "currency": profile["currency"],
+            "dataset_profile": profile,
+            "raw_columns": list(raw_df.columns),
+            "dynamic_num_cols": num_cols,
+            "dynamic_cat_cols": cat_cols,
+            "feature_schema": feature_schema,
+            "data_quality": profile["data_quality_report"],
+            "analytics": analytics_payload,
+            "holdout_df": scored_df,
+            "models": models,
+            "best_model": best_model,
+            "best_model_accuracy_pct": round(float(test_eval.get(best_model, {}).get("roc_auc", 0.0)) * 100.0, 1) if has_target else 0.0,
+            "preprocessor": dyn_pre,
+            "X_train_mean": X_trans.mean(axis=0),
+            "cv_results": {},
+            "test_evaluations": test_eval,
+            "statistical_tests": {},
+            "decile_lift_summary": [],
+            "total_dataset_rows": int(len(scored_df)),
+            "train_rows": int(len(scored_df) * 0.75) if has_target else 0,
+            "test_rows": int(len(scored_df) * 0.25) if has_target else int(len(scored_df)),
+            "baseline_churn_rate": float(scored_df["churn_label"].mean()) if has_target else 0.0,
+            "test_churn_rate": float(scored_df["churn_label"].mean()) if has_target else 0.0,
+            "total_churners": int(scored_df["churn_label"].sum()) if has_target else 0,
+        }
+        self.challenger_bundle = None
+        self.baseline_holdout_df = scored_df.copy()
+        self.baseline_probs = scored_df["pred_proba"].to_numpy(dtype=float)
+        self.feature_groups = _build_feature_group_map(dyn_pre)
+        self._init_explainers()
+        joblib.dump(self.bundle, self._org_bundle_path(), compress=3)
+        return self.get_overview()
+
+    def remap_active_dataset(
+        self,
+        industry: Optional[str] = None,
+        manual_mapping: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Re-profile and re-analyse the currently loaded dataset with user-supplied column overrides."""
+        if self.bundle.get("is_empty"):
+            raise ValueError("No dataset is currently loaded to remap.")
+        holdout = self.bundle.get("holdout_df")
+        if holdout is None or holdout.empty:
+            raise ValueError("Active dataset contains no records to remap.")
+        raw_cols = self.bundle.get("raw_columns") or [
+            c for c in holdout.columns
+            if not c.startswith("prob_") and c not in {
+                "pred_proba", "churn_label", "pca_x", "pca_y", "is_anomaly",
+                "anomaly_score", "segment_name", "estimated_clv", "revenue_at_risk",
+                "uplift_tier", "decile",
+            }
+        ]
+        raw_cols_present = [c for c in raw_cols if c in holdout.columns]
+        raw_df = holdout[raw_cols_present].copy().reset_index(drop=True)
+        chosen_industry = industry or self.bundle.get("industry", "Auto")
+        filename = self.bundle.get("dataset_name", "active_dataset.csv")
+        return self.load_custom_csv(
+            raw_df,
+            filename=filename,
+            industry=chosen_industry,
+            retrain_mode="evaluate_only",
+            manual_mapping=manual_mapping or {},
+        )
+
+    def get_simulator_schema(self) -> Dict[str, Any]:
+        """Return interactive what-if simulator schema matched strictly to the active dataset."""
+        if self.bundle.get("is_empty"):
+            return {
+                "available": False,
+                "mode": "unavailable",
+                "reason": "No dataset has been uploaded yet.",
+                "fields": [],
+                "model_name": "Awaiting Data",
+                "available_models": [],
+            }
+        has_gt = bool(self.bundle.get("has_ground_truth", False))
+        models = list(self.bundle.get("models", {}).keys())
+        if not has_gt or not models:
+            profile = self.bundle.get("dataset_profile") or {}
+            reason = (profile.get("unavailable_capabilities") or {}).get(
+                "risk_simulator",
+                "Requires a valid labeled churn target column to train a supervised predictive model.",
+            )
+            return {
+                "available": False,
+                "mode": "unavailable",
+                "reason": reason,
+                "fields": [],
+                "model_name": self.bundle.get("best_model", "Unsupervised Behavioral Engine"),
+                "available_models": [],
             }
 
-        return self.get_overview()
+        is_full_telco = (
+            not self.bundle.get("is_custom_dataset")
+            and self.bundle.get("industry") == "Telecom"
+        ) or (
+            self.bundle.get("industry") == "Telecom"
+            and all(c in (self.bundle.get("raw_columns") or []) for c in REQUIRED_INPUT_COLS)
+        )
+        if is_full_telco:
+            return {
+                "available": True,
+                "mode": "telco_full",
+                "reason": "",
+                "fields": [],
+                "model_name": self._resolve_model_name(None),
+                "available_models": models,
+            }
+
+        return {
+            "available": True,
+            "mode": "dynamic",
+            "reason": "",
+            "fields": self.bundle.get("feature_schema", []),
+            "model_name": self._resolve_model_name(None),
+            "available_models": models,
+            "industry": self.bundle.get("industry", "Unknown"),
+            "currency": self.bundle.get("currency", {"code": "USD", "symbol": "$"}),
+        }
+
+    def predict_dynamic(
+        self, features: Dict[str, Any], model_name: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Run live what-if prediction and explanation against an arbitrary labeled uploaded schema."""
+        if self.bundle.get("is_empty") or not self.bundle.get("models") or not self.bundle.get("has_ground_truth"):
+            raise ValueError("Dynamic supervised prediction is unavailable for the active dataset.")
+
+        num_cols: List[str] = self.bundle.get("dynamic_num_cols", [])
+        cat_cols: List[str] = self.bundle.get("dynamic_cat_cols", [])
+        schema_map = {f["name"]: f for f in self.bundle.get("feature_schema", [])}
+
+        row: Dict[str, Any] = {}
+        for c in num_cols:
+            raw_v = features.get(c, schema_map.get(c, {}).get("default", 0.0))
+            parsed = pd.to_numeric(pd.Series([raw_v]), errors="coerce").iloc[0]
+            row[c] = float(0.0 if pd.isna(parsed) else parsed)
+        for c in cat_cols:
+            raw_v = features.get(c, schema_map.get(c, {}).get("default", "Missing"))
+            row[c] = "Missing" if raw_v is None or str(raw_v).strip() == "" else str(raw_v)
+
+        X_one = pd.DataFrame([row])
+        X_trans = self.bundle["preprocessor"].transform(X_one)
+
+        all_probs: Dict[str, float] = {}
+        for name, clf in self.bundle["models"].items():
+            all_probs[name] = round(float(clf.predict_proba(X_trans)[0, 1]), 4)
+
+        active_model = self._resolve_model_name(model_name)
+        prob = all_probs[active_model]
+        clipped = min(max(prob, 1e-6), 1.0 - 1e-6)
+        log_odds = round(float(math.log(clipped / (1.0 - clipped))), 4)
+
+        # Compute feature attributions using active dynamic feature_groups
+        base_val = 0.0
+        contributions: List[Dict[str, Any]] = []
+        if self.feature_groups:
+            clf = self.bundle["models"][active_model]
+            sv_1d: Optional[np.ndarray] = None
+            if active_model == "Logistic Regression":
+                x_mean = self.bundle["X_train_mean"]
+                sv_1d = (X_trans[0] - x_mean) * clf.coef_[0]
+                base_val = float(clf.intercept_[0] + np.dot(x_mean, clf.coef_[0]))
+            elif active_model in ("LightGBM", "XGBoost", "Random Forest"):
+                try:
+                    explainer = self._get_explainer(active_model)
+                    raw_sv = explainer.shap_values(X_trans)
+                    sv_2d, base_val = _extract_positive_shap(raw_sv, explainer.expected_value)
+                    sv_1d = sv_2d[0]
+                except Exception:
+                    sv_1d = None
+            if sv_1d is not None:
+                for feat, indices in self.feature_groups:
+                    valid_idx = [i for i in indices if i < len(sv_1d)]
+                    if not valid_idx:
+                        continue
+                    val_sum = float(np.sum(sv_1d[valid_idx]))
+                    raw_val = row.get(feat, "")
+                    contributions.append(
+                        {
+                            "feature": feat,
+                            "label": feat.replace("_", " ").title(),
+                            "value": str(raw_val),
+                            "shap_value": round(val_sum, 4),
+                            "direction": "increases_risk" if val_sum >= 0 else "reduces_risk",
+                        }
+                    )
+                contributions.sort(key=lambda c: abs(c["shap_value"]), reverse=True)
+
+        if prob < 0.25:
+            tier, level = "Low Risk (Under 25%)", "low"
+            action = "Customer profile shows healthy retention signals; maintain standard engagement."
+        elif prob < 0.45:
+            tier, level = "Moderate Risk (25% – 45%)", "moderate"
+            action = "Schedule proactive nurture outreach focused on top risk drivers below."
+        else:
+            tier, level = "High Risk — Priority Action (45%+)", "high"
+            action = "Trigger targeted retention intervention based on the highest-impact attributes."
+
+        top_inc = [c for c in contributions if c["shap_value"] > 0][:3]
+        playbook = (
+            [f"Address '{d['label']}' (current value: {d['value']}), which increases predicted churn risk." for d in top_inc]
+            if top_inc
+            else ["No strong upward risk drivers identified; continue standard customer care."]
+        )
+
+        avg_clv = float(((self.bundle.get("analytics") or {}).get("clv_summary") or {}).get("avg_clv", 0.0))
+        return {
+            "customerID": str(features.get("customerID", "SIM-CUSTOM")),
+            "active_model": active_model,
+            "churn_probability": prob,
+            "log_odds": log_odds,
+            "base_log_odds": round(base_val, 4),
+            "risk_tier": tier,
+            "risk_level": level,
+            "recommended_action": action,
+            "estimated_expected_ltv_at_risk": round(prob * avg_clv, 2),
+            "all_model_probabilities": all_probs,
+            "engineered_features": {},
+            "shap_drivers": contributions[:10],
+            "retention_playbook": playbook,
+        }
 
     def promote_challenger(self) -> Dict[str, Any]:
         """Promote the staged challenger bundle to production champion for this tenant."""
@@ -657,6 +1044,25 @@ class RetentionIQEngine:
         return self.get_overview()
 
     def get_monitoring(self) -> Dict[str, Any]:
+        if self.bundle.get("is_empty"):
+            return {
+                "feature_drift": {},
+                "max_feature_psi": 0.0,
+                "prediction_drift": {
+                    "psi": 0.0,
+                    "status": "awaiting_data",
+                    "baseline_mean_prob": 0.0,
+                    "current_mean_prob": 0.0,
+                },
+                "data_quality": {"missing_imputed": 0, "duplicates_removed": 0, "degradation_alert": False},
+                "telemetry": {
+                    "requests_total": 0,
+                    "errors_5xx_total": 0,
+                    "avg_api_latency_ms": 0.0,
+                    "ml_inferences_total": 0,
+                    "avg_inference_latency_ms": 0.0,
+                },
+            }
         base_df = self.baseline_holdout_df if self.baseline_holdout_df is not None else self.bundle["holdout_df"]
         base_p = self.baseline_probs if self.baseline_probs is not None else self.bundle["holdout_df"]["pred_proba"].to_numpy(dtype=float)
         cur_df = self.bundle["holdout_df"]
@@ -703,11 +1109,55 @@ class RetentionIQEngine:
         return self.get_overview()
 
     def get_overview(self, active_model: Optional[str] = None) -> Dict[str, Any]:
+        if self.bundle.get("is_empty"):
+            return {
+                "project_name": "RetentionIQ",
+                "has_data": False,
+                "dataset": "No Dataset Uploaded",
+                "industry": self.bundle.get("industry", "Telecom"),
+                "currency": self.bundle.get("currency", {"code": "USD", "symbol": "$"}),
+                "supported_industries": SUPPORTED_INDUSTRIES,
+                "data_quality": self.bundle.get("data_quality", {}),
+                "analytics": self.bundle.get("analytics", {}),
+                "is_custom_dataset": False,
+                "has_ground_truth": False,
+                "sample_size_total": 0,
+                "train_samples": 0,
+                "test_samples": 0,
+                "total_churners": 0,
+                "baseline_churn_rate": 0.0,
+                "test_churn_rate": 0.0,
+                "available_models": [],
+                "best_model": "Awaiting Data",
+                "best_model_accuracy_pct": 0.0,
+                "default_model": "Awaiting Data",
+                "model_rankings": [],
+                "statistical_tests": {},
+                "decile_lift_summary": [],
+                "default_simulation": {
+                    "model_name": "Awaiting Data",
+                    "cohort_size": 0,
+                    "total_churners": 0,
+                    "capacity_limit": 0,
+                    "selected": {"threshold": 0.21, "net_savings": 0, "cost_incurred": 0, "total_flagged": 0, "tp": 0, "fp": 0, "fn": 0, "tn": 0, "precision": 0, "recall": 0, "overflow": 0},
+                    "naive_default": {"threshold": 0.5, "net_savings": 0, "cost_incurred": 0, "total_flagged": 0, "tp": 0, "fp": 0, "fn": 0, "tn": 0, "precision": 0, "recall": 0, "overflow": 0},
+                    "optimal": {"threshold": 0.21, "net_savings": 0, "cost_incurred": 0, "total_flagged": 0, "tp": 0, "fp": 0, "fn": 0, "tn": 0, "precision": 0, "recall": 0, "overflow": 0},
+                    "savings_delta_vs_naive": 0.0,
+                    "curve": [],
+                },
+                "global_importance": {},
+                "segment_drivers": {"contract": [], "payment": [], "internet": [], "security": []},
+                "tier_counts": {"low": 0, "moderate": 0, "high": 0},
+            }
         holdout_df: pd.DataFrame = self.bundle["holdout_df"]
         has_gt = bool(self.bundle.get("has_ground_truth", True))
         best_model = self._resolve_model_name(active_model)
 
-        sim = self.simulate_policy(SimulationRequest(model_name=best_model))  # type: ignore[arg-type]
+        if self.bundle.get("models"):
+            sim = self.simulate_policy(SimulationRequest(model_name=best_model))
+        else:
+            zero_pt = SimulationPoint(threshold=0.21, net_savings=0.0, cost_incurred=0.0, total_flagged=0, tp=0, fp=0, fn=0, tn=0, precision=0.0, recall=0.0, overflow=0)
+            sim = SimulationResponse(model_name=best_model, cohort_size=len(holdout_df), total_churners=0, capacity_limit=0, selected=zero_pt, naive_default=zero_pt, optimal=zero_pt, savings_delta_vs_naive=0.0, curve=[])
         y_true = holdout_df["churn_label"].to_numpy(dtype=int)
 
         roc_curves: Dict[str, List[Dict[str, float]]] = {}
@@ -756,9 +1206,11 @@ class RetentionIQEngine:
             grouped.sort(key=lambda x: x["importance"], reverse=True)
             global_importance[name] = grouped[:10]
 
-        metric_col = "churn_label" if has_gt else f"prob_{best_model}"
+        metric_col = "churn_label" if has_gt else (f"prob_{best_model}" if f"prob_{best_model}" in holdout_df.columns else "pred_proba")
 
         def _segment_rates(col: str) -> List[Dict[str, Any]]:
+            if col not in holdout_df.columns:
+                return []
             grp = (
                 holdout_df.groupby(col, observed=False)[metric_col]
                 .agg(["count", "mean"])
@@ -770,27 +1222,47 @@ class RetentionIQEngine:
                     "count": int(r["count"]),
                     "churn_rate": round(float(r["mean"]) * 100.0, 1),
                 }
-                for _, r in grp.sort_values("mean", ascending=False).iterrows()
+                for _, r in grp.sort_values("mean", ascending=False).head(12).iterrows()
             ]
 
-        sec_bucket = holdout_df["security_services_count"].clip(upper=3).astype(str).replace({"3": "3+"})
-        sec_df = (
-            holdout_df.assign(sec_bucket=sec_bucket)
-            .groupby("sec_bucket")[metric_col]
-            .agg(["count", "mean"])
-            .reset_index()
-        )
-        sec_rates = [
-            {
-                "name": f"{r['sec_bucket']} Add-ons",
-                "count": int(r["count"]),
-                "churn_rate": round(float(r["mean"]) * 100.0, 1),
-            }
-            for _, r in sec_df.sort_values("sec_bucket").iterrows()
-        ]
+        if "security_services_count" in holdout_df.columns:
+            sec_bucket = holdout_df["security_services_count"].clip(upper=3).astype(str).replace({"3": "3+"})
+            sec_df = (
+                holdout_df.assign(sec_bucket=sec_bucket)
+                .groupby("sec_bucket")[metric_col]
+                .agg(["count", "mean"])
+                .reset_index()
+            )
+            sec_rates = [
+                {
+                    "name": f"{r['sec_bucket']} Add-ons",
+                    "count": int(r["count"]),
+                    "churn_rate": round(float(r["mean"]) * 100.0, 1),
+                }
+                for _, r in sec_df.sort_values("sec_bucket").iterrows()
+            ]
+        else:
+            sec_rates = []
+
+        profile = self.bundle.get("dataset_profile")
+        if profile is None and not self.bundle.get("is_empty"):
+            profile = build_dataset_profile(
+                holdout_df[[c for c in holdout_df.columns if not c.startswith("prob_") and c not in {"pred_proba", "churn_label", "pca_x", "pca_y", "is_anomaly", "anomaly_score", "segment_name", "estimated_clv", "revenue_at_risk", "uplift_tier", "decile"}]],
+                dataset_id=make_dataset_id(self.bundle.get("dataset_name", "default"), len(holdout_df), list(holdout_df.columns)),
+                org_id=self.org_id,
+                filename=self.bundle.get("dataset_name", "default"),
+                explicit_industry=self.bundle.get("industry", "Telecom"),
+            )
+
+        dynamic_drivers = []
+        if profile:
+            for c in profile.get("categorical_driver_columns", [])[:4]:
+                items = _segment_rates(c)
+                if items:
+                    dynamic_drivers.append({"column": c, "label": c.replace("_", " ").title(), "items": items})
 
         # Build plain-English ranked comparison table
-        test_eval = self.bundle["test_evaluations"]
+        test_eval = self.bundle.get("test_evaluations", {})
         ranked_models = sorted(
             test_eval.items(),
             key=lambda kv: (round(kv[1]["roc_auc"], 4), round(kv[1]["pr_auc"], 4), -round(kv[1]["brier_score"], 4)),
@@ -807,13 +1279,17 @@ class RetentionIQEngine:
             for m_name, m_metrics in ranked_models
         ]
 
-        active_proba = holdout_df[f"prob_{best_model}"]
+        active_proba = holdout_df[f"prob_{best_model}"] if f"prob_{best_model}" in holdout_df.columns else holdout_df["pred_proba"]
         best_eval = test_eval.get(best_model, {})
 
         return {
             "project_name": "RetentionIQ",
+            "has_data": True,
             "dataset": self.bundle.get("dataset_name", "IBM Telco Customer Churn (Default)"),
             "industry": self.bundle.get("industry", "Telecom"),
+            "currency": self.bundle.get("currency") or (self.bundle.get("data_quality") or {}).get("currency", {"code": "USD", "symbol": "$"}),
+            "dataset_profile": profile,
+            "dynamic_drivers": dynamic_drivers,
             "supported_industries": SUPPORTED_INDUSTRIES,
             "data_quality": self.bundle.get("data_quality", {}),
             "analytics": self.bundle.get("analytics", {}),
@@ -1004,10 +1480,13 @@ class RetentionIQEngine:
         )
 
     def simulate_policy(self, req: SimulationRequest) -> SimulationResponse:
+        if self.bundle.get("is_empty"):
+            zero_pt = SimulationPoint(threshold=0.21, net_savings=0.0, cost_incurred=0.0, total_flagged=0, tp=0, fp=0, fn=0, tn=0, precision=0.0, recall=0.0, overflow=0)
+            return SimulationResponse(model_name="Awaiting Data", cohort_size=0, total_churners=0, capacity_limit=0, selected=zero_pt, naive_default=zero_pt, optimal=zero_pt, savings_delta_vs_naive=0.0, curve=[])
         holdout_df: pd.DataFrame = self.bundle["holdout_df"]
-        y_true = holdout_df["churn_label"].to_numpy(dtype=int)
+        y_true = holdout_df["churn_label"].to_numpy(dtype=int) if "churn_label" in holdout_df.columns else np.zeros(len(holdout_df), dtype=int)
         model_name = self._resolve_model_name(req.model_name)
-        proba = holdout_df[f"prob_{model_name}"].to_numpy(dtype=float)
+        proba = holdout_df[f"prob_{model_name}"].to_numpy(dtype=float) if f"prob_{model_name}" in holdout_df.columns else holdout_df["pred_proba"].to_numpy(dtype=float)
 
         cohort_size = len(y_true)
         total_churners = int(y_true.sum())
@@ -1038,18 +1517,19 @@ class RetentionIQEngine:
             return None
         r = matches.iloc[0]
         resolved = self._resolve_model_name(None)
+        prob_col = f"prob_{resolved}"
+        raw_cols = self.bundle.get("raw_columns") or [
+            c for c in df.columns if not c.startswith("prob_") and c not in {"pred_proba", "churn_label", "pca_x", "pca_y", "is_anomaly", "anomaly_score", "segment_name", "estimated_clv", "revenue_at_risk", "uplift_tier", "decile"}
+        ]
+        raw_attrs = {c: (None if pd.isna(r[c]) else (r[c].item() if hasattr(r[c], "item") else r[c])) for c in raw_cols if c in r.index}
         return {
             "customerID": str(r["customerID"]),
-            "churn_probability": float(r[f"prob_{resolved}"]),
-            "estimated_clv": float(r.get("estimated_clv", 650.0)),
-            "revenue_at_risk": float(r.get("revenue_at_risk", 300.0)),
+            "churn_probability": float(r[prob_col]) if prob_col in r.index else float(r.get("pred_proba", 0.0)),
+            "estimated_clv": float(r.get("estimated_clv", 0.0)),
+            "revenue_at_risk": float(r.get("revenue_at_risk", 0.0)),
             "segment_name": str(r.get("segment_name", "At-Risk Account")),
             "is_anomaly": int(r.get("is_anomaly", 0)),
-            "Contract": str(r["Contract"]),
-            "tenure": int(r["tenure"]),
-            "MonthlyCharges": float(r["MonthlyCharges"]),
-            "PaymentMethod": str(r["PaymentMethod"]),
-            "security_services_count": int(r["security_services_count"]),
+            "raw_attributes": raw_attrs,
             "raw_row": r,
         }
 
@@ -1065,15 +1545,23 @@ class RetentionIQEngine:
         page: int = 1,
         page_size: int = 20,
     ) -> Dict[str, Any]:
+        if self.bundle.get("is_empty"):
+            return {
+                "total": 0,
+                "page": page,
+                "page_size": page_size,
+                "total_pages": 1,
+                "active_model": "Awaiting Data",
+                "items": [],
+            }
         df: pd.DataFrame = self.bundle["holdout_df"].copy()
         resolved = self._resolve_model_name(model_name)
         prob_col = f"prob_{resolved}"
-
-        df["active_prob"] = df[prob_col]
+        df["active_prob"] = df[prob_col] if prob_col in df.columns else df["pred_proba"]
         df = df.sort_values("active_prob", ascending=False).reset_index(drop=True)
         n_deciles = min(10, max(1, len(df)))
         df["active_decile"] = pd.qcut(
-            df.index, q=n_deciles, labels=[f"D{i}" for i in range(1, n_deciles + 1)]
+            df.index, q=n_deciles, labels=[f"D{i}" for i in range(1, n_deciles + 1)], duplicates="drop"
         ).astype(str)
 
         def _tier(p: float) -> str:
@@ -1087,10 +1575,14 @@ class RetentionIQEngine:
 
         if search:
             q = search.strip().lower()
-            df = df[df["customerID"].str.lower().str.contains(q, na=False)]
+            search_cols = [c for c in ["customerID", "customer_name", "full_name", "city"] if c in df.columns]
+            mask = pd.Series(False, index=df.index)
+            for sc in search_cols:
+                mask = mask | df[sc].astype(str).str.lower().str.contains(q, na=False)
+            df = df[mask]
         if risk_tier and risk_tier != "all":
             df = df[df["risk_level"] == risk_tier]
-        if contract and contract != "all":
+        if contract and contract != "all" and "Contract" in df.columns:
             df = df[df["Contract"] == contract]
         if decile and decile != "all":
             df = df[df["active_decile"] == decile]
@@ -1104,43 +1596,37 @@ class RetentionIQEngine:
         end = start + page_size
         slice_df = df.iloc[start:end]
 
+        raw_cols = self.bundle.get("raw_columns") or [
+            c for c in df.columns
+            if not c.startswith("prob_") and c not in {"pred_proba", "active_prob", "active_decile", "risk_level", "churn_label", "pca_x", "pca_y", "is_anomaly", "anomaly_score", "segment_name", "estimated_clv", "revenue_at_risk", "uplift_tier", "decile"}
+        ]
+
         records = []
         for _, r in slice_df.iterrows():
-            records.append(
-                {
-                    "customerID": str(r["customerID"]),
-                    "churn_probability": round(float(r["active_prob"]), 4),
-                    "actual_churn": int(r["churn_label"]),
-                    "decile": r["active_decile"],
-                    "risk_level": r["risk_level"],
-                    "segment_name": str(r.get("segment_name", "Core Value Subscribers")),
-                    "estimated_clv": round(float(r.get("estimated_clv", 650.0)), 2),
-                    "revenue_at_risk": round(float(r.get("revenue_at_risk", 0.0)), 2),
-                    "uplift_tier": str(r.get("uplift_tier", "High-Priority Persuadable")),
-                    "is_anomaly": int(r.get("is_anomaly", 0)),
-                    "anomaly_score": round(float(r.get("anomaly_score", 0.0)), 3),
-                    "gender": str(r["gender"]),
-                    "SeniorCitizen": int(r["SeniorCitizen"]),
-                    "Partner": str(r["Partner"]),
-                    "Dependents": str(r["Dependents"]),
-                    "tenure": int(r["tenure"]),
-                    "PhoneService": str(r["PhoneService"]),
-                    "MultipleLines": str(r["MultipleLines"]),
-                    "InternetService": str(r["InternetService"]),
-                    "OnlineSecurity": str(r["OnlineSecurity"]),
-                    "OnlineBackup": str(r["OnlineBackup"]),
-                    "DeviceProtection": str(r["DeviceProtection"]),
-                    "TechSupport": str(r["TechSupport"]),
-                    "StreamingTV": str(r["StreamingTV"]),
-                    "StreamingMovies": str(r["StreamingMovies"]),
-                    "Contract": str(r["Contract"]),
-                    "PaperlessBilling": str(r["PaperlessBilling"]),
-                    "PaymentMethod": str(r["PaymentMethod"]),
-                    "MonthlyCharges": round(float(r["MonthlyCharges"]), 2),
-                    "TotalCharges": round(float(r["TotalCharges"]), 2),
-                    "security_services_count": int(r["security_services_count"]),
-                }
-            )
+            raw_attrs = {
+                c: (None if pd.isna(r[c]) else (r[c].item() if hasattr(r[c], "item") else r[c]))
+                for c in raw_cols
+                if c in r.index
+            }
+            rec: Dict[str, Any] = {
+                "customerID": str(r["customerID"]),
+                "churn_probability": round(float(r["active_prob"]), 4),
+                "actual_churn": int(r.get("churn_label", 0)),
+                "decile": r["active_decile"],
+                "risk_level": r["risk_level"],
+                "segment_name": str(r.get("segment_name", "Core Value Accounts")),
+                "estimated_clv": round(float(r.get("estimated_clv", 0.0)), 2),
+                "revenue_at_risk": round(float(r.get("revenue_at_risk", 0.0)), 2),
+                "uplift_tier": str(r.get("uplift_tier", "Standard")),
+                "is_anomaly": int(r.get("is_anomaly", 0)),
+                "anomaly_score": round(float(r.get("anomaly_score", 0.0)), 3),
+                "raw_attributes": raw_attrs,
+            }
+            # Include normalized fields ONLY if those columns genuinely exist in the active dataset
+            for opt_col in ["Contract", "tenure", "MonthlyCharges", "TotalCharges", "PaymentMethod", "InternetService"]:
+                if opt_col in raw_cols and opt_col in r.index and not pd.isna(r[opt_col]):
+                    rec[opt_col] = r[opt_col].item() if hasattr(r[opt_col], "item") else r[opt_col]
+            records.append(rec)
 
         return {
             "total": total,

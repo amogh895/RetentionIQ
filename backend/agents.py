@@ -36,18 +36,17 @@ class AgentWorkflowOutput(BaseModel):
 
 class RetentionAgentState(TypedDict, total=False):
     org_id: int
+    dataset_id: str
     customer_id: str
+    customer_name: str
     industry: str
+    currency_symbol: str
     churn_probability: float
     estimated_clv: float
     revenue_at_risk: float
     segment_name: str
     is_anomaly: int
-    contract: str
-    tenure: int
-    monthly_charges: float
-    payment_method: str
-    security_count: int
+    raw_attributes: Dict[str, Any]
     top_drivers: List[str]
     risk_summary: str
     recommended_strategy: str
@@ -76,41 +75,67 @@ def _supervisor_node(state: RetentionAgentState) -> RetentionAgentState:
 
 def _risk_analysis_node(state: RetentionAgentState) -> RetentionAgentState:
     prob_pct = round(state["churn_probability"] * 100.0, 1)
+    sym = state.get("currency_symbol", "$")
     safe_drivers = [sanitize_untrusted_text(d, 80) for d in state.get("top_drivers", [])[:3]]
-    drivers_text = ", ".join(safe_drivers) or "Contract flexibility and recent billing pattern"
+    drivers_text = ", ".join(safe_drivers) or "Observed behavioral and engagement signals"
     seg = sanitize_untrusted_text(state.get("segment_name", "At-Risk Account"), 80)
     anomaly_note = " Behavioral anomaly detected compared to peer accounts." if state.get("is_anomaly", 0) == 1 else ""
     summary = (
         f"Customer {state['customer_id']} in segment '{seg}' carries a {prob_pct}% "
-        f"cancellation risk with ${state['revenue_at_risk']:,.0f} in expected revenue at risk "
-        f"(24-mo CLV: ${state['estimated_clv']:,.0f}). Primary drivers: {drivers_text}.{anomaly_note}"
+        f"risk score with {sym}{state['revenue_at_risk']:,.0f} in expected revenue exposure "
+        f"(estimated CLV: {sym}{state['estimated_clv']:,.0f}). Primary drivers: {drivers_text}.{anomaly_note}"
     )
     trace = list(state.get("agent_trace", []))
-    trace.append("Risk Analysis Agent: Synthesized churn score, anomaly signal, CLV exposure, and sanitized risk factors.")
+    trace.append("Risk Analysis Agent: Synthesized risk score, anomaly signal, CLV exposure, and grounded drivers.")
     return {"risk_summary": summary, "agent_trace": trace}
 
 
 def _retention_strategy_node(state: RetentionAgentState) -> RetentionAgentState:
     prob = state["churn_probability"]
-    contract = sanitize_untrusted_text(state.get("contract", "Month-to-month"), 40)
-    payment = sanitize_untrusted_text(state.get("payment_method", ""), 40)
-    sec = int(state.get("security_count", 0))
+    industry = state.get("industry", "Unknown")
+    raw = state.get("raw_attributes") or {}
+    sym = state.get("currency_symbol", "$")
 
     actions: List[str] = []
-    if contract == "Month-to-month":
-        actions.append("Offer a 15% loyalty discount to upgrade to a 1-Year commitment plan")
-    if payment == "Electronic check":
-        actions.append("Provide a $10 one-time credit to enroll in automatic bank/card autopay")
-    if sec == 0:
-        actions.append("Grant 3 complimentary months of Security & Priority Support add-ons")
+    if industry == "E-commerce":
+        cat = sanitize_untrusted_text(raw.get("preferred_category", ""), 40)
+        tier = sanitize_untrusted_text(raw.get("membership_type", raw.get("Contract", "")), 40)
+        days_idle = raw.get("days_since_last_purchase")
+        cart_ab = raw.get("cart_abandonment_rate")
+        if days_idle is not None and float(days_idle) >= 45:
+            actions.append(f"Launch win-back reactivation offer ({sym}250 loyalty voucher) after {int(float(days_idle))} days idle")
+        if cart_ab is not None and float(cart_ab) >= 0.30:
+            actions.append("Trigger cart-recovery reminder with free express shipping")
+        if cat:
+            actions.append(f"Send personalized {cat} collection recommendations")
+        if tier:
+            actions.append(f"Offer {tier} tier upgrade perk on next order")
+    elif industry == "EdTech":
+        actions.append("Send personalized learning-path milestone reminder and mentor check-in")
+        actions.append("Offer flexible study-schedule support or course-completion incentive")
+    elif industry == "Banking":
+        actions.append("Schedule dedicated relationship-manager portfolio review and fee waiver check")
+        actions.append("Offer loyalty rate / cashback benefit on primary account activity")
+    elif industry == "SaaS":
+        actions.append("Schedule Customer Success workflow adoption review and annual seat-lock discount")
+    else:
+        contract = sanitize_untrusted_text(raw.get("Contract", ""), 40)
+        payment = sanitize_untrusted_text(raw.get("PaymentMethod", ""), 40)
+        if contract == "Month-to-month":
+            actions.append("Offer a 15% loyalty discount to upgrade to an annual commitment plan")
+        if payment == "Electronic check":
+            actions.append(f"Provide a {sym}10 credit to enroll in automatic autopay")
+        if raw.get("OnlineSecurity") == "No" or raw.get("TechSupport") == "No":
+            actions.append("Grant 3 complimentary months of Priority Support & Security add-ons")
+
     if not actions:
-        actions.append("Schedule proactive Customer Success check-in and tailored loyalty perk")
+        actions.append("Schedule proactive Customer Success outreach with tailored loyalty incentive")
 
     urgency = "Immediate Outreach (Within 24h)" if prob >= 0.45 else "Automated Nurture Campaign"
     strategy = f"{urgency}: " + "; ".join(actions) + "."
 
     trace = list(state.get("agent_trace", []))
-    trace.append("Retention Strategy Agent: Matched behavioral segment and uplift tier to policy-compliant offer.")
+    trace.append(f"Retention Strategy Agent: Grounded {industry} intervention in actual uploaded customer attributes.")
     return {"recommended_strategy": strategy, "agent_trace": trace}
 
 
@@ -119,27 +144,41 @@ def _communication_node(state: RetentionAgentState) -> RetentionAgentState:
         raise PermissionError("Communication Agent lacks 'draft_email' authorization.")
 
     cid = state["customer_id"]
-    industry = state.get("industry", "Telecom")
-    contract = state.get("contract", "Month-to-month")
-    sec = int(state.get("security_count", 0))
+    cname = sanitize_untrusted_text(state.get("customer_name", ""), 60)
+    greeting = f"Hello {cname}," if cname else "Hello,"
+    industry = state.get("industry", "Customer")
+    raw = state.get("raw_attributes") or {}
+    strategy = state.get("recommended_strategy", "")
 
-    subject = f"Exclusive loyalty upgrade & priority benefits for your {industry} account ({cid})"
-    perk = (
-        "3 complimentary months of Security & Priority Support plus a 15% savings on an annual plan"
-        if contract == "Month-to-month" or sec == 0
-        else "a dedicated account review and VIP loyalty credit"
-    )
-    body = (
-        f"Hello,\n\n"
-        f"Thank you for being a valued {industry} customer (Account {cid}). "
-        f"We noticed your current plan could deliver much stronger value for your monthly spend.\n\n"
-        f"We would love to unlock {perk} — with no interruption to your service. "
-        f"Reply to this message or click below to activate your upgrade in one click.\n\n"
-        f"Warm regards,\nCustomer Success Team"
-    )
+    if industry == "E-commerce":
+        cat = sanitize_untrusted_text(raw.get("preferred_category", "your favorite styles"), 40)
+        subject = f"A special offer on {cat} waiting for you ({cid})"
+        body = (
+            f"{greeting}\n\n"
+            f"We appreciate having you shop with us (Account {cid}). "
+            f"Based on your interest in {cat}, we've reserved an exclusive loyalty reward for your next order.\n\n"
+            f"Recommended offer: {strategy}\n\n"
+            f"Warm regards,\nCustomer Experience Team"
+        )
+    elif industry == "EdTech":
+        subject = f"Continue your learning momentum with personalized support ({cid})"
+        body = (
+            f"{greeting}\n\n"
+            f"We're here to help you stay on track with your learning goals (Account {cid}).\n\n"
+            f"Next step: {strategy}\n\n"
+            f"Best regards,\nLearner Success Team"
+        )
+    else:
+        subject = f"Exclusive loyalty benefits for your {industry} account ({cid})"
+        body = (
+            f"{greeting}\n\n"
+            f"Thank you for being a valued {industry} customer (Account {cid}).\n\n"
+            f"We'd like to extend the following benefit: {strategy}\n\n"
+            f"Warm regards,\nCustomer Success Team"
+        )
 
     trace = list(state.get("agent_trace", []))
-    trace.append("Communication Agent: Drafted personalized outreach email within approved offer guardrails.")
+    trace.append("Communication Agent: Drafted domain-accurate outreach email grounded in verified attributes.")
     return {"draft_subject": subject, "draft_message": body, "agent_trace": trace}
 
 
@@ -147,17 +186,19 @@ def _workflow_prep_node(state: RetentionAgentState) -> RetentionAgentState:
     if "prepare_crm_payload" not in state.get("authorized_tools", []):
         raise PermissionError("Workflow Agent lacks 'prepare_crm_payload' authorization.")
 
-    idem_raw = f"{state.get('org_id', 1)}:{state['customer_id']}:{state.get('recommended_strategy', '')}"
+    idem_raw = f"{state.get('org_id', 1)}:{state.get('dataset_id', '')}:{state['customer_id']}:{state.get('recommended_strategy', '')}"
     idempotency_key = hashlib.sha256(idem_raw.encode("utf-8")).hexdigest()[:32]
 
     payload = {
         "n8n_webhook_event": "retentioniq.approved_intervention",
         "idempotency_key": idempotency_key,
         "org_id": int(state.get("org_id", 1)),
-        "industry": state.get("industry", "Telecom"),
+        "dataset_id": state.get("dataset_id", ""),
+        "industry": state.get("industry", "Unknown"),
         "customer_id": state["customer_id"],
         "churn_probability": round(state["churn_probability"], 4),
-        "revenue_at_risk_usd": round(state["revenue_at_risk"], 2),
+        "revenue_at_risk": round(state["revenue_at_risk"], 2),
+        "currency": state.get("currency_symbol", "$"),
         "segment": sanitize_untrusted_text(state.get("segment_name", ""), 80),
         "strategy": state.get("recommended_strategy", ""),
         "email_subject": state.get("draft_subject", ""),
@@ -199,22 +240,24 @@ def run_retention_agent_workflow(
     top_drivers: List[str],
     org_id: int = 1,
     max_retries: int = 2,
+    dataset_id: str = "",
+    currency_symbol: str = "$",
 ) -> Dict[str, Any]:
     """Execute the LangGraph multi-agent pipeline with retry policy and structured output validation."""
+    raw_attrs = customer_record.get("raw_attributes") or customer_record
     initial_state: RetentionAgentState = {
         "org_id": int(org_id),
+        "dataset_id": str(dataset_id),
         "customer_id": str(customer_record["customerID"]),
+        "customer_name": str(raw_attrs.get("customer_name", raw_attrs.get("full_name", ""))),
         "industry": industry,
-        "churn_probability": float(customer_record["churn_probability"]),
-        "estimated_clv": float(customer_record.get("estimated_clv", 650.0)),
-        "revenue_at_risk": float(customer_record.get("revenue_at_risk", 300.0)),
+        "currency_symbol": currency_symbol,
+        "churn_probability": float(customer_record.get("churn_probability", 0.0)),
+        "estimated_clv": float(customer_record.get("estimated_clv", 0.0)),
+        "revenue_at_risk": float(customer_record.get("revenue_at_risk", 0.0)),
         "segment_name": str(customer_record.get("segment_name", "At-Risk Account")),
         "is_anomaly": int(customer_record.get("is_anomaly", 0)),
-        "contract": str(customer_record.get("Contract", "Month-to-month")),
-        "tenure": int(customer_record.get("tenure", 12)),
-        "monthly_charges": float(customer_record.get("MonthlyCharges", 70.0)),
-        "payment_method": str(customer_record.get("PaymentMethod", "Electronic check")),
-        "security_count": int(customer_record.get("security_services_count", 0)),
+        "raw_attributes": raw_attrs,
         "top_drivers": top_drivers,
         "agent_trace": [],
     }

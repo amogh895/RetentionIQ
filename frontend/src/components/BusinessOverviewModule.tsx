@@ -1,11 +1,13 @@
 'use client';
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   Activity,
   AlertOctagon,
   Award,
   CheckCircle2,
+  ChevronDown,
   Database,
   DollarSign,
   Lightbulb,
@@ -14,6 +16,10 @@ import {
 } from 'lucide-react';
 import type { EChartsOption } from 'echarts';
 import EChartBox from './EChartBox';
+import AnimatedKpi from './ui/AnimatedKpi';
+import InteractiveCard from './ui/InteractiveCard';
+import StatusIndicator from './ui/StatusIndicator';
+import { useCurrency } from './ui/CurrencyContext';
 import type { OverviewResponse } from '@/lib/types';
 
 interface Props {
@@ -23,21 +29,10 @@ interface Props {
 }
 
 export default function BusinessOverviewModule({ overview, activeModel, onNavigate }: Props) {
-  const {
-    dataset,
-    industry,
-    has_ground_truth,
-    sample_size_total,
-    total_churners,
-    baseline_churn_rate,
-    best_model_accuracy_pct,
-    model_rankings,
-    decile_lift_summary,
-    default_simulation,
-    statistical_tests,
-    global_importance,
-    analytics,
-  } = overview;
+  const { formatMoney } = useCurrency();
+  const [insightsExpanded, setInsightsExpanded] = useState(true);
+
+  const { dataset, industry, dataset_profile, has_ground_truth, sample_size_total, total_churners, baseline_churn_rate, best_model_accuracy_pct, model_rankings, decile_lift_summary, default_simulation, statistical_tests, global_importance, analytics } = overview;
 
   const activeDeciles = decile_lift_summary || [];
   const d1 = activeDeciles[0];
@@ -82,246 +77,266 @@ export default function BusinessOverviewModule({ overview, activeModel, onNaviga
 
   return (
     <div className="space-y-6">
-      {/* KPI Cards */}
+      {/* Animated KPI Strip */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              {has_ground_truth ? 'Customers Leaving' : 'Predicted Risk Rate'}
-            </span>
-            <Activity className="w-4 h-4 text-amber-500" />
-          </div>
-          <div className="text-2xl font-extrabold text-slate-900 mt-2">
-            {(baseline_churn_rate * 100).toFixed(1)}%
-          </div>
-          <p className="text-xs text-slate-500 mt-1">
-            {total_churners.toLocaleString()} of {sample_size_total.toLocaleString()} accounts
-          </p>
-        </div>
+        <AnimatedKpi
+          label={has_ground_truth ? 'Customers Leaving' : 'Predicted Risk Rate'}
+          value={baseline_churn_rate * 100}
+          format={(v) => `${v.toFixed(1)}%`}
+          subtitle={`${total_churners.toLocaleString()} of ${sample_size_total.toLocaleString()} accounts`}
+          badgeText={has_ground_truth ? 'Observed' : 'Scored'}
+          badgeTone="amber"
+          icon={Activity}
+          onClick={() => onNavigate('customers')}
+        />
 
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Revenue at Risk
-            </span>
-            <DollarSign className="w-4 h-4 text-rose-600" />
-          </div>
-          <div className="text-2xl font-extrabold text-rose-600 mt-2">
-            ${Math.round(clv?.total_revenue_at_risk || 0).toLocaleString()}
-          </div>
-          <p className="text-xs text-slate-500 mt-1">
-            {clv?.high_value_at_risk_count || 0} high-value accounts exposed
-          </p>
-        </div>
+        <AnimatedKpi
+          label="Revenue at Risk"
+          value={Math.round(clv?.total_revenue_at_risk || 0)}
+          format={(v) => formatMoney(Math.round(v))}
+          subtitle={`${clv?.high_value_at_risk_count || 0} high-value accounts`}
+          badgeText="24m Exposure"
+          badgeTone="rose"
+          icon={DollarSign}
+          onClick={() => onNavigate('revenue')}
+        />
 
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Winning AI Accuracy
-            </span>
-            <Award className="w-4 h-4 text-indigo-600" />
-          </div>
-          <div className="text-2xl font-extrabold text-indigo-600 mt-2">{best_model_accuracy_pct}%</div>
-          <p className="text-xs text-slate-500 mt-1 truncate">Auto-picked: {activeModel}</p>
-        </div>
+        <AnimatedKpi
+          label={has_ground_truth ? 'Model Accuracy' : 'Analysis Mode'}
+          value={has_ground_truth ? best_model_accuracy_pct : analytics?.segments?.length || 0}
+          format={(v) => (has_ground_truth ? `${v.toFixed(1)}%` : `${Math.round(v)} Segments`)}
+          subtitle={activeModel}
+          badgeText={has_ground_truth ? 'Validated' : 'Unsupervised'}
+          badgeTone={has_ground_truth ? 'indigo' : 'amber'}
+          icon={Award}
+          onClick={() => onNavigate('data')}
+        />
 
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Top 10% Hit Rate
-            </span>
-            <TrendingUp className="w-4 h-4 text-purple-600" />
-          </div>
-          <div className="text-2xl font-extrabold text-purple-600 mt-2">
-            {((d1?.churn_rate || 0) * 100).toFixed(0)}%
-          </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Top 20% catches {(d2?.cum_gains_pct || 0).toFixed(0)}% of departures
-          </p>
-        </div>
+        <AnimatedKpi
+          label="Top 20% Capture"
+          value={d2?.cum_gains_pct || 0}
+          format={(v) => `${v.toFixed(1)}%`}
+          subtitle={d1 ? `${d1.lift.toFixed(2)}x top-decile lift` : 'Priority ranking'}
+          badgeText="Lift"
+          badgeTone="indigo"
+          icon={TrendingUp}
+          onClick={() => onNavigate('analytics')}
+        />
 
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Extra Value Protected
-            </span>
-            <AlertOctagon className="w-4 h-4 text-emerald-600" />
-          </div>
-          <div className="text-2xl font-extrabold text-emerald-600 mt-2">
-            +${Math.round(simGain).toLocaleString()}
-          </div>
-          <p className="text-xs text-slate-500 mt-1">
-            {anomalies?.total_anomalies || 0} unusual accounts flagged
-          </p>
-        </div>
+        <AnimatedKpi
+          label="Projected Savings"
+          value={Math.round(simGain)}
+          format={(v) => `${v >= 0 ? '+' : ''}${formatMoney(Math.round(v))}`}
+          subtitle={`${anomalies?.total_anomalies || 0} behavior anomalies`}
+          badgeText="Net Gain"
+          badgeTone="emerald"
+          icon={AlertOctagon}
+          onClick={() => onNavigate('revenue')}
+        />
       </section>
 
-      {/* Workspace Summary + Plain-English Takeaways */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <div className="lg:col-span-5 bg-gradient-to-br from-slate-900 via-indigo-950 to-indigo-900 rounded-2xl p-6 text-white flex flex-col justify-between shadow-md">
-          <div>
-            <div className="flex items-center gap-2 text-indigo-300 text-xs font-semibold uppercase tracking-wider">
+      {/* Executive Summary Banner */}
+      <InteractiveCard className="p-5 sm:p-6" hoverable={false}>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <span className="p-2 rounded-lg bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400">
               <Database className="w-4 h-4" />
-              {industry} Workspace &bull; Active Data
+            </span>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-slate-50">
+                  Executive Intelligence Brief &mdash; {dataset}
+                </h2>
+                <StatusIndicator label={industry} tone="info" />
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                {sample_size_total.toLocaleString()} accounts &bull; Champion: {activeModel} ({best_model_accuracy_pct}%)
+              </p>
             </div>
-            <h2 className="text-base font-bold mt-1.5 break-all">{dataset}</h2>
-            <p className="text-xs text-slate-300 mt-2 leading-relaxed">
-              RetentionIQ combines Supervised Prediction, Unsupervised Segmentation, PyTorch Deep Learning, Explainable Drivers, and LangGraph AI Automation behind one simple business dashboard.
-            </p>
           </div>
-          <div className="flex flex-wrap gap-2.5 mt-5">
+
+          <div className="flex items-center gap-2">
             <button
+              type="button"
               onClick={() => onNavigate('customers')}
-              className="px-3.5 py-2 text-xs font-semibold rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white transition cursor-pointer"
+              className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white transition cursor-pointer"
             >
-              View Customer Directory
+              Inspect Priority Accounts
             </button>
             <button
-              onClick={() => onNavigate('automation')}
-              className="px-3.5 py-2 text-xs font-semibold rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 transition cursor-pointer"
+              type="button"
+              onClick={() => setInsightsExpanded((v) => !v)}
+              aria-expanded={insightsExpanded}
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-white transition cursor-pointer"
             >
-              AI Agent Approvals
+              <ChevronDown
+                className={`w-4 h-4 transition-transform ${insightsExpanded ? 'rotate-180' : ''}`}
+              />
             </button>
           </div>
         </div>
 
-        <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
-          <div className="flex items-center gap-2 pb-3 border-b border-slate-100">
-            <Lightbulb className="w-4 h-4 text-amber-500" />
-            <h3 className="text-sm font-bold text-slate-900">Key Business Takeaways</h3>
-          </div>
-          {statistical_tests?.contract_test ? (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-4 text-xs">
-              <div className="p-3.5 rounded-xl bg-rose-50/70 border border-rose-200">
-                <div className="font-semibold text-rose-900">Contract Flexibility Risk</div>
-                <div className="text-xl font-extrabold text-rose-700 mt-1">
-                  {(statistical_tests.contract_test.m2m_churn_rate * 100).toFixed(0)}% vs{' '}
-                  {(statistical_tests.contract_test.long_term_churn_rate * 100).toFixed(0)}%
+        <AnimatePresence initial={false}>
+          {insightsExpanded && (
+            <motion.div
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ duration: 0.2 }}
+              className="overflow-hidden"
+            >
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-4 pt-4 border-t border-slate-100 dark:border-slate-800 text-xs">
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3.5 border border-slate-200/70 dark:border-slate-700/60">
+                  <div className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                    <Lightbulb className="w-3.5 h-3.5 text-amber-500" /> Dataset Profile
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                    Industry: <strong>{industry}</strong>{' '}
+                    {dataset_profile?.industry_confidence
+                      ? `(${Math.round(dataset_profile.industry_confidence * 100)}% confidence)`
+                      : ''}{' '}
+                    &bull; <strong>{dataset_profile?.detected_columns?.length || 0}</strong> source columns detected.
+                  </p>
                 </div>
-                <div className="text-[11px] text-rose-800 mt-1">
-                  Monthly plan exits vs annual/2-year contract exits
-                </div>
-              </div>
 
-              <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200">
-                <div className="font-semibold text-amber-900">Early Loyalty Window</div>
-                <div className="text-xl font-extrabold text-amber-700 mt-1">
-                  {statistical_tests.tenure_test?.median_churn.toFixed(0)} vs{' '}
-                  {statistical_tests.tenure_test?.median_retained.toFixed(0)} mos
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3.5 border border-slate-200/70 dark:border-slate-700/60">
+                  <div className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" /> Active Capabilities
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                    {has_ground_truth && statistical_tests?.tenure_test
+                      ? `Median churned tenure: ${statistical_tests.tenure_test.median_churn} mo vs ${statistical_tests.tenure_test.median_retained} mo retained.`
+                      : `Enabled: ${(dataset_profile?.available_capabilities || ['descriptive_intelligence']).map((c) => c.replace(/_/g, ' ')).join(', ')}.`}
+                  </p>
                 </div>
-                <div className="text-[11px] text-amber-800 mt-1">
-                  Typical stay of departing vs loyal customers
-                </div>
-              </div>
 
-              <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200">
-                <div className="font-semibold text-indigo-900">Monthly Spend Sensitivity</div>
-                <div className="text-xl font-extrabold text-indigo-700 mt-1">
-                  ${statistical_tests.monthly_charges_test?.median_churn.toFixed(0)} vs $
-                  {statistical_tests.monthly_charges_test?.median_retained.toFixed(0)}
-                </div>
-                <div className="text-[11px] text-indigo-800 mt-1">
-                  Typical monthly bill of leaving vs staying accounts
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3.5 border border-slate-200/70 dark:border-slate-700/60">
+                  <div className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-indigo-500" /> Recommended Next Action
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                    {has_ground_truth
+                      ? `Prioritize the top 20% risk cohort (${d2?.cum_gains_pct?.toFixed(1) || 0}% capture) and launch AI-drafted retention workflows.`
+                      : `Review ${anomalies?.total_anomalies || 0} behavioral anomalies and high-exposure segments in Customer Intelligence.`}
+                  </p>
                 </div>
               </div>
-            </div>
-          ) : (
-            <p className="text-xs text-slate-500 mt-4">
-              Historical comparisons will appear automatically when labeled history is present.
-            </p>
+            </motion.div>
           )}
-        </div>
-      </section>
+        </AnimatePresence>
+      </InteractiveCard>
 
-      {/* Capture Chart + Winning Engine Comparison + Top Signals */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <h4 className="text-sm font-bold text-slate-900">
-            How Fast Priority Calling Catches Leaving Customers
-          </h4>
-          <p className="text-[11px] text-slate-500 mb-2">
-            Contacting highest-risk customers first saves dramatically more accounts than random outreach
-          </p>
-          <EChartBox option={captureOption} height={255} />
-        </div>
+      {/* Main Charts Row */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <InteractiveCard className="p-5 sm:p-6">
+          <div className="flex items-center justify-between mb-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50">
+                Priority Calling Capture Curve
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Cumulative churners captured vs random outreach
+              </p>
+            </div>
+            <StatusIndicator label={`${d2?.cum_gains_pct?.toFixed(0) || 0}% @ Top 20%`} tone="info" />
+          </div>
+          <EChartBox option={captureOption} height={265} />
+        </InteractiveCard>
 
-        <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="pb-3 border-b border-slate-100">
-            <h4 className="text-sm font-bold text-slate-900">
-              AI Engine Evaluation &amp; Automatic Winner Selection
-            </h4>
-            <p className="text-[11px] text-slate-500">
-              5 predictive &amp; PyTorch Deep Learning engines tested automatically — best engine runs live
+        <InteractiveCard className="p-5 sm:p-6">
+          <div className="flex items-center justify-between mb-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50">
+                Top Churn Risk Drivers ({activeModel})
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Global feature attribution ranking
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('predict')}
+              className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+            >
+              Simulate Risk &rarr;
+            </button>
+          </div>
+          <div className="space-y-3 mt-2">
+            {activeImportance.slice(0, 7).map((item, idx) => {
+              const pct = Math.max(6, Math.round((item.importance / maxImp) * 100));
+              return (
+                <div key={item.feature} className="space-y-1">
+                  <div className="flex justify-between text-xs">
+                    <span className="font-medium text-slate-700 dark:text-slate-300">
+                      {idx + 1}. {item.feature}
+                    </span>
+                    <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      {item.importance.toFixed(1)}
+                    </span>
+                  </div>
+                  <div className="h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <motion.div
+                      initial={{ width: 0 }}
+                      animate={{ width: `${pct}%` }}
+                      transition={{ duration: 0.45, delay: idx * 0.04 }}
+                      className="h-full rounded-full bg-indigo-600 dark:bg-indigo-500"
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </InteractiveCard>
+      </div>
+
+      {/* Model Benchmark Table */}
+      <InteractiveCard className="p-5 sm:p-6" hoverable={false}>
+        <div className="flex items-center justify-between mb-4">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50">
+              Automated Model Benchmark &amp; Champion Selection
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Evaluated on independent stratified holdout split
             </p>
           </div>
-          <div className="overflow-x-auto mt-3">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="bg-slate-100 text-slate-700 font-semibold">
-                  <th className="p-2.5 rounded-tl-lg">Engine Evaluated</th>
-                  <th className="p-2.5">Prediction Accuracy</th>
-                  <th className="p-2.5">Score Reliability</th>
-                  <th className="p-2.5 rounded-tr-lg">Status</th>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead className="text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+              <tr>
+                <th className="py-2.5 pr-4">Model</th>
+                <th className="py-2.5 px-3">Accuracy Score</th>
+                <th className="py-2.5 px-3">Reliability</th>
+                <th className="py-2.5 px-3">Family</th>
+                <th className="py-2.5 pl-3">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              {(model_rankings || []).map((m) => (
+                <tr
+                  key={m.name}
+                  className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                >
+                  <td className="py-2.5 pr-4 font-semibold text-slate-900 dark:text-slate-100">
+                    {m.name}
+                  </td>
+                  <td className="py-2.5 px-3 font-mono">{m.accuracy_score.toFixed(1)}%</td>
+                  <td className="py-2.5 px-3 font-mono">{m.reliability_score.toFixed(1)}%</td>
+                  <td className="py-2.5 px-3">{m.is_deep_learning ? 'Deep Learning' : 'Classical ML'}</td>
+                  <td className="py-2.5 pl-3">
+                    {m.is_selected ? (
+                      <StatusIndicator label="Champion" tone="success" />
+                    ) : (
+                      <StatusIndicator label="Evaluated" tone="neutral" />
+                    )}
+                  </td>
                 </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {(model_rankings || []).map((row) => (
-                  <tr key={row.name} className={row.is_selected ? 'bg-indigo-50/80 font-semibold' : ''}>
-                    <td className="p-2.5 text-slate-900">
-                      <div className="flex items-center gap-1.5">
-                        <span>{row.name}</span>
-                        {row.is_deep_learning && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 font-semibold">
-                            Neural Net
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="p-2.5 font-mono text-indigo-700 font-bold">{row.accuracy_score}%</td>
-                    <td className="p-2.5 font-mono text-slate-700">{row.reliability_score}%</td>
-                    <td className="p-2.5">
-                      {row.is_selected ? (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
-                          <CheckCircle2 className="w-3 h-3" /> Selected Winner
-                        </span>
-                      ) : (
-                        <span className="text-[11px] text-slate-400">Tested</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+              ))}
+            </tbody>
+          </table>
         </div>
-      </section>
-
-      {/* Top Signals */}
-      <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
-        <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-          <div>
-            <h4 className="text-sm font-bold text-slate-900">Top Risk Signals Monitored by {activeModel}</h4>
-            <p className="text-[11px] text-slate-500">Customer details that carry the highest predictive weight</p>
-          </div>
-          <ShieldCheck className="w-5 h-5 text-indigo-600" />
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
-          {activeImportance.slice(0, 8).map((item) => (
-            <div key={item.feature} className="text-xs">
-              <div className="flex justify-between mb-1">
-                <span className="font-medium text-slate-700">{item.label}</span>
-                <span className="font-mono font-bold text-indigo-700">{item.importance.toFixed(1)}% weight</span>
-              </div>
-              <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
-                <div
-                  className="h-full rounded-full bg-indigo-600 transition-all duration-300"
-                  style={{ width: `${Math.min(100, (item.importance / maxImp) * 100)}%` }}
-                />
-              </div>
-            </div>
-          ))}
-        </div>
-      </section>
+      </InteractiveCard>
     </div>
   );
 }

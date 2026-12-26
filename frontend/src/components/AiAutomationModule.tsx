@@ -4,8 +4,16 @@ import React, { useEffect, useState } from 'react';
 import { Bot, CheckCircle2, Loader2, Send, ThumbsDown, ThumbsUp, Webhook, XCircle } from 'lucide-react';
 import { api } from '@/lib/api';
 import type { IntegrationEventItem, WorkflowItem } from '@/lib/types';
+import AnimatedKpi from './ui/AnimatedKpi';
+import InteractiveCard from './ui/InteractiveCard';
+import StatusIndicator from './ui/StatusIndicator';
+import { useProcessing } from './ui/ProcessingContext';
+import { useToast } from './ui/ToastContext';
 
 export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: string }) {
+  const { runProcess } = useProcessing();
+  const { notify } = useToast();
+
   const [stats, setStats] = useState({
     total: 0,
     pending_approval: 0,
@@ -43,12 +51,46 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
     loadWorkflows();
   }, []);
 
-  const handleDecision = async (id: number, decision: 'approve' | 'reject') => {
-    setBusyId(id);
+  const handleDecision = async (w: WorkflowItem, decision: 'approve' | 'reject') => {
+    const ed = edits[w.id];
+    if (decision === 'approve') {
+      await runProcess({
+        title: `Executing Approved Retention Workflow (${w.customer_id})`,
+        description:
+          'Dispatching signed webhooks to CRM, Email, and n8n automation connectors.',
+        completionTitle: `Workflow Executed for ${w.customer_id}`,
+        actionLabel: 'Back to Automation Queue',
+        stages: [
+          'Validating manager approval & idempotency key',
+          'Dispatching CRM task & customer record update',
+          'Dispatching Email & n8n automation webhook',
+          'Recording integration audit trail',
+        ],
+        task: async ({ setStage }) => {
+          setStage(0, 'Recording manager decision...');
+          const updated = await api.decideWorkflow(w.id, 'approve', ed?.subject, ed?.message);
+          setStage(3, 'Refreshing workflow & integration history...');
+          await loadWorkflows();
+          return {
+            result: updated,
+            summaryMetrics: [
+              { label: 'Customer', value: w.customer_id },
+              { label: 'Status', value: updated.status },
+              { label: 'Delivery', value: updated.n8n_delivery || 'dispatched' },
+              { label: 'Risk Score', value: `${w.risk_score_pct.toFixed(1)}%` },
+            ],
+          };
+        },
+        onSuccess: () => notify(`Workflow approved & executed for ${w.customer_id}`, 'success'),
+      });
+      return;
+    }
+
+    setBusyId(w.id);
     try {
-      const ed = edits[id];
-      await api.decideWorkflow(id, decision, ed?.subject, ed?.message);
+      await api.decideWorkflow(w.id, 'reject', ed?.subject, ed?.message);
       await loadWorkflows();
+      notify(`Workflow rejected for ${w.customer_id}`, 'info');
     } finally {
       setBusyId(null);
     }
@@ -59,6 +101,7 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
     try {
       await api.updateWorkflowOutcome(id, outcome);
       await loadWorkflows();
+      notify(`Outcome recorded as ${outcome}`, outcome === 'retained' ? 'success' : 'info');
     } finally {
       setBusyId(null);
     }
@@ -66,46 +109,54 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
 
   return (
     <div className="space-y-6">
-      {/* Header & Outcome KPI Strip */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="text-xs font-semibold uppercase text-slate-500">Awaiting Manager Approval</div>
-          <div className="text-2xl font-extrabold text-amber-600 mt-1.5">{stats.pending_approval}</div>
-          <p className="text-xs text-slate-500 mt-1">Human-in-the-Loop review queue</p>
-        </div>
-
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="text-xs font-semibold uppercase text-slate-500">Approved &amp; Sent to n8n</div>
-          <div className="text-2xl font-extrabold text-indigo-600 mt-1.5">{stats.approved_executed}</div>
-          <p className="text-xs text-slate-500 mt-1">CRM tasks &amp; emails triggered</p>
-        </div>
-
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="text-xs font-semibold uppercase text-slate-500">Verified Saves</div>
-          <div className="text-2xl font-extrabold text-emerald-600 mt-1.5">{stats.retained_outcomes}</div>
-          <p className="text-xs text-slate-500 mt-1">Customers retained after outreach</p>
-        </div>
-
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="text-xs font-semibold uppercase text-slate-500">Save Success Rate</div>
-          <div className="text-2xl font-extrabold text-slate-900 mt-1.5">{stats.retention_success_rate_pct}%</div>
-          <p className="text-xs text-slate-500 mt-1">Tracked closed-loop outcomes</p>
-        </div>
+        <AnimatedKpi
+          label="Awaiting Approval"
+          value={stats.pending_approval}
+          subtitle="Human-in-the-Loop queue"
+          badgeText="Review"
+          badgeTone="amber"
+          icon={Bot}
+        />
+        <AnimatedKpi
+          label="Approved & Executed"
+          value={stats.approved_executed}
+          subtitle="CRM, Email & n8n dispatches"
+          badgeText="Automated"
+          badgeTone="indigo"
+          icon={Send}
+        />
+        <AnimatedKpi
+          label="Verified Saves"
+          value={stats.retained_outcomes}
+          subtitle="Customers retained post-outreach"
+          badgeText="Retained"
+          badgeTone="emerald"
+          icon={CheckCircle2}
+        />
+        <AnimatedKpi
+          label="Save Success Rate"
+          value={stats.retention_success_rate_pct}
+          format={(v) => `${v.toFixed(1)}%`}
+          subtitle="Closed-loop outcome tracking"
+          badgeText="ROI"
+          badgeTone="slate"
+          icon={Webhook}
+        />
       </section>
 
-      {/* LangGraph Multi-Agent Approval Cards */}
       <section className="space-y-4">
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-              <Bot className="w-5 h-5 text-indigo-600" />
+            <h2 className="text-base font-bold text-slate-900 dark:text-slate-50 flex items-center gap-2">
+              <Bot className="w-4 h-4 text-indigo-600" />
               LangGraph AI Retention Workflows &amp; Human Approval Queue
             </h2>
-            <p className="text-xs text-slate-500">
-              AI agents analyze risk, select a save strategy, and draft customer outreach — nothing is sent without manager approval.
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Review agent reasoning, edit outreach copy, and approve before any external action runs.
             </p>
           </div>
-          {loading && <Loader2 className="w-5 h-5 text-indigo-600 animate-spin" />}
+          {loading && <Loader2 className="w-4 h-4 text-indigo-600 animate-spin" />}
         </div>
 
         {workflows.map((w) => {
@@ -115,187 +166,182 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
           const ed = edits[w.id] || { subject: w.draft_subject, message: w.draft_message };
 
           return (
-            <div key={w.id} className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+            <InteractiveCard key={w.id} className="p-5 sm:p-6 space-y-4" hoverable={false}>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <span className="font-mono font-bold text-sm text-slate-900">{w.customer_id}</span>
-                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800">
-                    {w.risk_score_pct}% Leave Risk
+                  <span className="font-mono font-bold text-sm text-slate-900 dark:text-white">
+                    {w.customer_id}
                   </span>
-                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-800">
-                    ${w.clv_at_risk.toLocaleString()} Revenue at Risk
+                  <StatusIndicator
+                    label={w.segment_name}
+                    tone={w.risk_score_pct >= 45 ? 'critical' : 'warning'}
+                  />
+                  <span className="text-xs font-mono text-slate-500">
+                    {w.risk_score_pct.toFixed(1)}% churn risk
                   </span>
-                  <span className="text-xs text-slate-500">{w.segment_name}</span>
                 </div>
 
-                <div>
-                  {isPending && (
-                    <span className="px-3 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
-                      Needs Approval
-                    </span>
-                  )}
-                  {isApproved && (
-                    <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800">
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Approved &amp; Dispatched
-                    </span>
-                  )}
-                  {w.status === 'rejected' && (
-                    <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold bg-slate-200 text-slate-700">
-                      <XCircle className="w-3.5 h-3.5" /> Declined
-                    </span>
-                  )}
-                </div>
+                <StatusIndicator
+                  label={w.status.replace('_', ' ')}
+                  tone={isPending ? 'warning' : isApproved ? 'success' : 'neutral'}
+                  pulse={isPending}
+                />
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 text-xs">
-                <div className="lg:col-span-5 space-y-3">
-                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-                    <div className="font-bold text-slate-800 mb-1">Risk Analysis Agent Summary</div>
-                    <p className="text-slate-600 leading-relaxed">{w.risk_summary}</p>
+              {/* 5-Node Agent Trace */}
+              <div className="flex flex-wrap gap-2 text-[11px]">
+                {(w.agent_trace || []).map((step, i) => (
+                  <div
+                    key={`${w.id}-${i}`}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/70 flex items-center gap-1.5"
+                  >
+                    <CheckCircle2 className="w-3 h-3 text-emerald-500 shrink-0" />
+                    <span className="text-slate-600 dark:text-slate-300">{step}</span>
                   </div>
+                ))}
+              </div>
 
-                  <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200">
-                    <div className="font-bold text-indigo-900 mb-1">Retention Strategy Agent Plan</div>
-                    <p className="text-indigo-800 leading-relaxed">{w.recommended_strategy}</p>
+              {/* Strategy & Editable Communication Preview */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs">
+                <div className="lg:col-span-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 p-3.5 space-y-2">
+                  <div className="font-bold text-slate-800 dark:text-slate-200">
+                    Recommended Strategy
                   </div>
-
-                  <details className="p-3 rounded-xl bg-slate-900 text-slate-200">
-                    <summary className="font-semibold cursor-pointer flex items-center gap-1.5 text-[11px]">
-                      <Webhook className="w-3.5 h-3.5 text-emerald-400" /> n8n Automation Payload
-                    </summary>
-                    <pre className="mt-2 text-[10px] overflow-x-auto text-emerald-300">
-                      {JSON.stringify(w.n8n_payload, null, 2)}
-                    </pre>
-                  </details>
+                  <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {w.recommended_strategy}
+                  </p>
+                  <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-500">
+                    Risk summary: {w.risk_summary}
+                  </div>
                 </div>
 
-                <div className="lg:col-span-7 space-y-3">
+                <div className="lg:col-span-8 space-y-2.5">
                   <div>
-                    <label className="font-bold text-slate-700 block mb-1">
-                      Communication Agent Draft Subject
+                    <label className="font-semibold text-slate-600 dark:text-slate-300 block mb-1">
+                      Outreach Subject
                     </label>
                     <input
                       type="text"
-                      disabled={!isPending}
+                      disabled={!isPending || !canApprove}
                       value={ed.subject}
                       onChange={(e) =>
-                        setEdits((prev) => ({ ...prev, [w.id]: { ...ed, subject: e.target.value } }))
+                        setEdits((p) => ({ ...p, [w.id]: { ...ed, subject: e.target.value } }))
                       }
-                      className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white disabled:bg-slate-50"
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 disabled:opacity-70"
                     />
                   </div>
-
                   <div>
-                    <label className="font-bold text-slate-700 block mb-1">Personalized Message</label>
+                    <label className="font-semibold text-slate-600 dark:text-slate-300 block mb-1">
+                      Personalized Message Body
+                    </label>
                     <textarea
-                      rows={5}
-                      disabled={!isPending}
+                      rows={3}
+                      disabled={!isPending || !canApprove}
                       value={ed.message}
                       onChange={(e) =>
-                        setEdits((prev) => ({ ...prev, [w.id]: { ...ed, message: e.target.value } }))
+                        setEdits((p) => ({ ...p, [w.id]: { ...ed, message: e.target.value } }))
                       }
-                      className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white disabled:bg-slate-50"
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 disabled:opacity-70"
                     />
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                    {isPending ? (
-                      canApprove ? (
-                        <div className="flex gap-2.5">
-                          <button
-                            disabled={busy}
-                            onClick={() => handleDecision(w.id, 'approve')}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition cursor-pointer"
-                          >
-                            {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                            Approve &amp; Trigger Workflow
-                          </button>
-                          <button
-                            disabled={busy}
-                            onClick={() => handleDecision(w.id, 'reject')}
-                            className="px-4 py-2 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 font-semibold transition cursor-pointer"
-                          >
-                            Decline
-                          </button>
-                        </div>
-                      ) : (
-                        <span className="text-xs font-semibold text-amber-700 bg-amber-50 px-3 py-1.5 rounded-lg border border-amber-200">
-                          Manager or Admin role required to approve external execution
-                        </span>
-                      )
-                    ) : isApproved ? (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-slate-500 font-semibold">Record Customer Outcome:</span>
-                        <button
-                          disabled={busy}
-                          onClick={() => handleOutcome(w.id, 'retained')}
-                          className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border font-semibold cursor-pointer ${
-                            w.outcome === 'retained'
-                              ? 'bg-emerald-600 text-white border-emerald-600'
-                              : 'bg-white text-emerald-700 border-emerald-300 hover:bg-emerald-50'
-                          }`}
-                        >
-                          <ThumbsUp className="w-3.5 h-3.5" /> Stayed (Retained)
-                        </button>
-                        <button
-                          disabled={busy}
-                          onClick={() => handleOutcome(w.id, 'churned')}
-                          className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border font-semibold cursor-pointer ${
-                            w.outcome === 'churned'
-                              ? 'bg-rose-600 text-white border-rose-600'
-                              : 'bg-white text-rose-700 border-rose-300 hover:bg-rose-50'
-                          }`}
-                        >
-                          <ThumbsDown className="w-3.5 h-3.5" /> Left (Churned)
-                        </button>
-                      </div>
-                    ) : null}
                   </div>
                 </div>
               </div>
-            </div>
+
+              {/* Actions */}
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-[11px] text-slate-500">
+                  Outcome:{' '}
+                  <strong className="text-slate-800 dark:text-slate-200">
+                    {w.outcome || 'pending'}
+                  </strong>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  {isPending && canApprove && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleDecision(w, 'reject')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold cursor-pointer"
+                      >
+                        <XCircle className="w-3.5 h-3.5" /> Reject
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleDecision(w, 'approve')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        <Send className="w-3.5 h-3.5" /> Approve &amp; Execute
+                      </button>
+                    </>
+                  )}
+                  {isApproved && canApprove && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleOutcome(w.id, 'retained')}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-xs font-semibold cursor-pointer"
+                      >
+                        <ThumbsUp className="w-3.5 h-3.5" /> Mark Retained
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleOutcome(w.id, 'churned')}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold cursor-pointer"
+                      >
+                        <ThumbsDown className="w-3.5 h-3.5" /> Mark Churned
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            </InteractiveCard>
           );
         })}
       </section>
 
-      {/* CRM, Email & n8n Integration Execution Log */}
-      <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
-        <h3 className="text-sm font-bold text-slate-900 mb-3">
-          CRM, Email &amp; n8n Execution Log (Idempotent Audit Trail)
-        </h3>
-        {integrationEvents.length === 0 ? (
-          <p className="text-xs text-slate-500">No external workflow dispatches recorded yet. Approve a workflow above to execute.</p>
-        ) : (
+      {/* Integration Dispatch Log */}
+      {integrationEvents.length > 0 && (
+        <InteractiveCard className="p-5 sm:p-6" hoverable={false}>
+          <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50 mb-3 flex items-center gap-2">
+            <Webhook className="w-4 h-4 text-indigo-500" />
+            Integration Dispatch Audit Log
+          </h3>
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="bg-slate-100 text-slate-700">
-                  <th className="p-2.5">Provider</th>
-                  <th className="p-2.5">Event</th>
-                  <th className="p-2.5">Customer</th>
-                  <th className="p-2.5">Status</th>
-                  <th className="p-2.5">Attempts</th>
+            <table className="w-full text-xs text-left">
+              <thead className="text-[11px] uppercase text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                <tr>
+                  <th className="py-2 pr-3">Provider</th>
+                  <th className="py-2 px-3">Event</th>
+                  <th className="py-2 px-3">Status</th>
+                  <th className="py-2 px-3">Attempts</th>
+                  <th className="py-2 pl-3">Idempotency Key</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
-                {integrationEvents.map((ev) => (
-                  <tr key={ev.id}>
-                    <td className="p-2.5 font-semibold text-slate-900">{ev.provider}</td>
-                    <td className="p-2.5 font-mono text-[11px]">{ev.event_type}</td>
-                    <td className="p-2.5 font-mono">{ev.customer_id}</td>
-                    <td className="p-2.5">
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700">
-                        {ev.status}
-                      </span>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {integrationEvents.slice(0, 12).map((ev) => (
+                  <tr key={ev.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <td className="py-2 pr-3 font-semibold">{ev.provider}</td>
+                    <td className="py-2 px-3 font-mono">{ev.event_type}</td>
+                    <td className="py-2 px-3">
+                      <StatusIndicator
+                        label={ev.status}
+                        tone={ev.status === 'failed' ? 'critical' : 'success'}
+                      />
                     </td>
-                    <td className="p-2.5 font-mono">{ev.attempts}</td>
+                    <td className="py-2 px-3 font-mono">{ev.attempts}</td>
+                    <td className="py-2 pl-3 font-mono text-slate-500">{ev.idempotency_key}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-        )}
-      </section>
+        </InteractiveCard>
+      )}
     </div>
   );
 }

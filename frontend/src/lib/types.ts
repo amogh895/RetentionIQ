@@ -49,10 +49,75 @@ export interface SurvivalPoint {
   survival_pct: number;
 }
 
+export interface SimulatorField {
+  name: string;
+  label: string;
+  type: 'numeric' | 'monetary' | 'categorical';
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: string[];
+  default: string | number;
+}
+
+export interface SimulatorSchema {
+  available: boolean;
+  mode: 'telco_full' | 'dynamic' | 'unavailable';
+  reason: string;
+  fields: SimulatorField[];
+  model_name: string;
+  available_models: string[];
+  industry?: string;
+  currency?: { code: string; symbol: string };
+}
+
+export interface DatasetProfile {
+  dataset_id: string;
+  organization_id: number;
+  filename: string;
+  schema_version: string;
+  industry: string;
+  industry_inferred: string;
+  industry_confidence: number;
+  industry_evidence: string[];
+  industry_source: string;
+  currency: { code: string; symbol: string };
+  detected_columns: string[];
+  column_types: Record<string, string>;
+  customer_identifier?: string | null;
+  target_column?: string | null;
+  has_valid_target: boolean;
+  feature_mapping: Record<string, { source_column: string; match_type: string; confidence: number; column_type: string }>;
+  ambiguous_mappings: string[];
+  available_capabilities: string[];
+  unavailable_capabilities: Record<string, string>;
+  display_columns: Array<{ key: string; label: string; type: string }>;
+  categorical_driver_columns: string[];
+  numeric_columns: string[];
+  data_quality_report: {
+    initial_rows: number;
+    clean_rows: number;
+    duplicates_removed: number;
+    missing_values_total: number;
+    column_count: number;
+    has_churn_labels: boolean;
+  };
+}
+
+export interface DynamicDriverGroup {
+  column: string;
+  label: string;
+  items: Array<{ name: string; count: number; churn_rate: number }>;
+}
+
 export interface OverviewResponse {
   project_name: string;
+  has_data?: boolean;
   dataset: string;
   industry: string;
+  currency?: { code: string; symbol: string };
+  dataset_profile?: DatasetProfile | null;
+  dynamic_drivers?: DynamicDriverGroup[];
   supported_industries: string[];
   data_quality: {
     industry?: string;
@@ -92,6 +157,7 @@ export interface OverviewResponse {
     cohort_retention?: Array<{ cohort: string; customers: number; retention_rate_pct: number; monthly_revenue: number }>;
     six_month_forecast?: Array<{ month: string; projected_retention_pct: number; projected_mrr: number }>;
     survival_curves: {
+      available?: boolean;
       curves: Record<string, SurvivalPoint[]>;
       median_retention_months: Record<string, number>;
       censoring_rate_pct?: number;
@@ -150,26 +216,27 @@ export interface CustomerRecord {
   uplift_tier: string;
   is_anomaly: number;
   anomaly_score: number;
-  gender: 'Female' | 'Male';
-  SeniorCitizen: 0 | 1;
-  Partner: 'Yes' | 'No';
-  Dependents: 'Yes' | 'No';
-  tenure: number;
-  PhoneService: 'Yes' | 'No';
-  MultipleLines: 'Yes' | 'No' | 'No phone service';
-  InternetService: 'DSL' | 'Fiber optic' | 'No';
-  OnlineSecurity: 'Yes' | 'No' | 'No internet service';
-  OnlineBackup: 'Yes' | 'No' | 'No internet service';
-  DeviceProtection: 'Yes' | 'No' | 'No internet service';
-  TechSupport: 'Yes' | 'No' | 'No internet service';
-  StreamingTV: 'Yes' | 'No' | 'No internet service';
-  StreamingMovies: 'Yes' | 'No' | 'No internet service';
-  Contract: 'Month-to-month' | 'One year' | 'Two year';
-  PaperlessBilling: 'Yes' | 'No';
-  PaymentMethod: 'Electronic check' | 'Mailed check' | 'Bank transfer (automatic)' | 'Credit card (automatic)';
-  MonthlyCharges: number;
-  TotalCharges: number;
-  security_services_count: number;
+  raw_attributes?: Record<string, string | number | boolean | null>;
+  gender?: 'Female' | 'Male';
+  SeniorCitizen?: 0 | 1;
+  Partner?: 'Yes' | 'No';
+  Dependents?: 'Yes' | 'No';
+  tenure?: number;
+  PhoneService?: 'Yes' | 'No';
+  MultipleLines?: 'Yes' | 'No' | 'No phone service';
+  InternetService?: 'DSL' | 'Fiber optic' | 'No';
+  OnlineSecurity?: 'Yes' | 'No' | 'No internet service';
+  OnlineBackup?: 'Yes' | 'No' | 'No internet service';
+  DeviceProtection?: 'Yes' | 'No' | 'No internet service';
+  TechSupport?: 'Yes' | 'No' | 'No internet service';
+  StreamingTV?: 'Yes' | 'No' | 'No internet service';
+  StreamingMovies?: 'Yes' | 'No' | 'No internet service';
+  Contract?: 'Month-to-month' | 'One year' | 'Two year' | string;
+  PaperlessBilling?: 'Yes' | 'No';
+  PaymentMethod?: string;
+  MonthlyCharges?: number;
+  TotalCharges?: number;
+  security_services_count?: number;
 }
 
 export interface PredictionResponse {

@@ -121,13 +121,37 @@ export const api = {
       10000
     ),
 
-  uploadDataset: (file: File, industry: string, retrainMode = 'evaluate_only') => {
+  uploadDataset: (
+    file: File,
+    industry: string,
+    retrainMode = 'evaluate_only',
+    manualMapping?: Record<string, string>
+  ) => {
     const form = new FormData();
     form.append('file', file);
     form.append('industry', industry);
     form.append('retrain_mode', retrainMode);
+    if (manualMapping && Object.keys(manualMapping).length > 0) {
+      form.append('manual_mapping_json', JSON.stringify(manualMapping));
+    }
     return request<OverviewResponse>('/api/v1/dataset/upload', { method: 'POST', body: form });
   },
+
+  remapDataset: (industry: string | undefined, manualMapping: Record<string, string>) =>
+    request<OverviewResponse>('/api/v1/dataset/remap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ industry, manual_mapping: manualMapping }),
+    }),
+
+  simulatorSchema: () => request<import('./types').SimulatorSchema>('/api/v1/simulator/schema'),
+
+  predictDynamic: (features: Record<string, unknown>, modelName?: string) =>
+    request<PredictionResponse>('/api/v1/predict/dynamic', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ features, model_name: modelName }),
+    }),
 
   loadIndustrySample: (industry: string) =>
     request<OverviewResponse>('/api/v1/dataset/sample', {
