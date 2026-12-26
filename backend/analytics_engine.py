@@ -209,38 +209,58 @@ def compute_unsupervised_and_clv(
             if c not in excluded and work[c].nunique(dropna=True) > 1
         ][:8]
 
-    scaler = StandardScaler()
-    X_unsup = scaler.fit_transform(work[unsup_cols].fillna(0).astype(float))
+    can_cluster = len(unsup_cols) >= 1 and len(work) >= 4
+    can_autoencode = X_trans is not None and X_trans.ndim == 2 and X_trans.shape[1] >= 1 and len(work) >= 10
 
-    n_clusters = min(4, max(2, len(work) // 20))
-    kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
-    clusters = kmeans.fit_predict(X_unsup)
+    if can_cluster:
+        X_raw_unsup = work[unsup_cols].apply(pd.to_numeric, errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        scaler = StandardScaler()
+        X_unsup = scaler.fit_transform(X_raw_unsup)
 
-    # Cluster quality & bootstrap stability
-    sil = float(silhouette_score(X_unsup, clusters)) if len(np.unique(clusters)) > 1 and len(work) > n_clusters else 0.0
-    db_idx = float(davies_bouldin_score(X_unsup, clusters)) if len(np.unique(clusters)) > 1 else 0.0
-    km_alt = KMeans(n_clusters=n_clusters, random_state=99, n_init=5).fit_predict(X_unsup)
-    ari = float(adjusted_rand_score(clusters, km_alt))
+        n_clusters = min(4, max(2, len(work) // 20)) if len(work) >= 4 else 1
+        if n_clusters >= 2 and len(np.unique(X_unsup, axis=0)) >= n_clusters:
+            kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+            clusters = kmeans.fit_predict(X_unsup)
+            sil = float(silhouette_score(X_unsup, clusters)) if len(np.unique(clusters)) > 1 and len(work) > n_clusters else 0.0
+            db_idx = float(davies_bouldin_score(X_unsup, clusters)) if len(np.unique(clusters)) > 1 else 0.0
+            km_alt = KMeans(n_clusters=n_clusters, random_state=99, n_init=5).fit_predict(X_unsup)
+            ari = float(adjusted_rand_score(clusters, km_alt))
+        else:
+            clusters = np.zeros(len(work), dtype=int)
+            sil, db_idx, ari = 0.0, 0.0, 1.0
 
-    centroids_df = work.assign(cluster=clusters).groupby("cluster")[unsup_cols].mean()
-    cluster_names = _assign_segment_names(centroids_df)
-    work["segment_name"] = [cluster_names[int(c)] for c in clusters]
+        centroids_df = work.assign(cluster=clusters).groupby("cluster")[unsup_cols].mean()
+        cluster_names = _assign_segment_names(centroids_df)
+        work["segment_name"] = [cluster_names[int(c)] for c in clusters]
 
-    pca = PCA(n_components=2, random_state=42)
-    coords = pca.fit_transform(X_unsup)
-    work["pca_x"] = np.round(coords[:, 0], 3)
-    work["pca_y"] = np.round(coords[:, 1], 3)
+        if X_unsup.shape[1] >= 2:
+            pca = PCA(n_components=2, random_state=42)
+            coords = pca.fit_transform(X_unsup)
+            work["pca_x"] = np.round(coords[:, 0], 3)
+            work["pca_y"] = np.round(coords[:, 1], 3)
+        else:
+            work["pca_x"] = np.round(X_unsup[:, 0], 3)
+            work["pca_y"] = 0.0
 
-    # Anomaly Detection Ensemble
-    iso = IsolationForest(contamination=0.05, random_state=42, n_jobs=1)
-    iso_pred = iso.fit_predict(X_unsup)
+        # Anomaly Detection Ensemble
+        iso = IsolationForest(contamination=min(0.05, max(0.01, 1.0 / len(work))), random_state=42, n_jobs=1)
+        iso_pred = iso.fit_predict(X_unsup)
+    else:
+        sil, db_idx, ari = 0.0, 0.0, 0.0
+        work["segment_name"] = "General Cohort"
+        work["pca_x"] = 0.0
+        work["pca_y"] = 0.0
+        iso_pred = np.ones(len(work), dtype=int)
 
-    ae = PyTorchAutoencoderDetector(latent_dim=6, epochs=12 if is_custom else 16, batch_size=512, random_state=42)
-    ae.fit(X_trans)
-    ae_scores, ae_flags = ae.anomaly_flags(X_trans)
-
-    work["anomaly_score"] = np.round(ae_scores, 3)
-    work["is_anomaly"] = ((iso_pred == -1) | (ae_flags == 1)).astype(int)
+    if can_autoencode:
+        ae = PyTorchAutoencoderDetector(latent_dim=min(6, max(2, X_trans.shape[1])), epochs=12 if is_custom else 16, batch_size=512, random_state=42)
+        ae.fit(X_trans)
+        ae_scores, ae_flags = ae.anomaly_flags(X_trans)
+        work["anomaly_score"] = np.round(ae_scores, 3)
+        work["is_anomaly"] = ((iso_pred == -1) | (ae_flags == 1)).astype(int)
+    else:
+        work["anomaly_score"] = 0.0
+        work["is_anomaly"] = (iso_pred == -1).astype(int)
 
     # Anomaly validation: compare churn risk of flagged anomalies vs normal accounts
     anom_mask = work["is_anomaly"] == 1

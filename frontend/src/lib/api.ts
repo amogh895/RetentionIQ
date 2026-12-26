@@ -121,6 +121,50 @@ export const api = {
       10000
     ),
 
+  previewDataset: (files: File[], industry = 'Auto') => {
+    const form = new FormData();
+    files.forEach((f) => form.append('files', f));
+    form.append('industry', industry);
+    return request<{
+      filename: string;
+      files: Array<{ filename: string; rows: number; columns: string[] }>;
+      relationships: Array<{
+        left_file: string;
+        left_key: string;
+        right_file: string;
+        right_key: string;
+        matched_values: number;
+        overlap_pct: number;
+      }>;
+      merge_metadata: Record<string, unknown>;
+      profile: import('./types').DatasetProfile;
+    }>('/api/v1/dataset/preview', { method: 'POST', body: form });
+  },
+
+  uploadMultiDataset: (
+    files: File[],
+    industry: string,
+    retrainMode = 'evaluate_only',
+    options?: {
+      joinKey?: string;
+      manualMapping?: Record<string, string>;
+      ignoredColumns?: string[];
+    }
+  ) => {
+    const form = new FormData();
+    files.forEach((f) => form.append('files', f));
+    form.append('industry', industry);
+    form.append('retrain_mode', retrainMode);
+    if (options?.joinKey) form.append('join_key', options.joinKey);
+    if (options?.manualMapping && Object.keys(options.manualMapping).length > 0) {
+      form.append('manual_mapping_json', JSON.stringify(options.manualMapping));
+    }
+    if (options?.ignoredColumns && options.ignoredColumns.length > 0) {
+      form.append('ignored_columns_json', JSON.stringify(options.ignoredColumns));
+    }
+    return request<OverviewResponse>('/api/v1/dataset/upload-multi', { method: 'POST', body: form });
+  },
+
   uploadDataset: (
     file: File,
     industry: string,

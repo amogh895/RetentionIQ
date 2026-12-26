@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any, Dict, List, TypedDict
+from typing import Any, Dict, List, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
@@ -48,6 +48,9 @@ class RetentionAgentState(TypedDict, total=False):
     segment_name: str
     is_anomaly: int
     raw_attributes: Dict[str, Any]
+    dataset_schema: List[str]
+    canonical_mappings: Dict[str, str]
+    available_capabilities: List[str]
     top_drivers: List[str]
     risk_summary: str
     recommended_strategy: str
@@ -266,6 +269,9 @@ def run_retention_agent_workflow(
     dataset_id: str = "",
     currency_symbol: str = "$",
     has_ground_truth: bool = True,
+    dataset_schema: Optional[List[str]] = None,
+    canonical_mappings: Optional[Dict[str, str]] = None,
+    available_capabilities: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Execute the LangGraph multi-agent pipeline with retry policy and structured output validation."""
     raw_attrs = customer_record.get("raw_attributes") or customer_record
@@ -284,6 +290,9 @@ def run_retention_agent_workflow(
         "is_anomaly": int(customer_record.get("is_anomaly", 0)),
         "raw_attributes": raw_attrs,
         "top_drivers": top_drivers,
+        "dataset_schema": dataset_schema or list(raw_attrs.keys())[:30],
+        "canonical_mappings": canonical_mappings or {},
+        "available_capabilities": available_capabilities or [],
         "agent_trace": [],
     }
 

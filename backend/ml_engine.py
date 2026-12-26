@@ -33,9 +33,11 @@ from xgboost import XGBClassifier
 
 from backend.adapters import SUPPORTED_INDUSTRIES, adapt_industry_dataframe, generate_industry_sample_csv
 from backend.analytics_engine import compute_unsupervised_and_clv
+from backend.dataset_normalizer import compute_rfm_scores, merge_related_datasets
 from backend.dataset_profiler import (
     build_dataset_profile,
     clean_numeric_series,
+    detect_file_relationships,
     make_dataset_id,
     validate_target_column,
 )
@@ -599,9 +601,19 @@ class RetentionIQEngine:
         industry: str = "Auto",
         retrain_mode: str = "evaluate_only",
         manual_mapping: Optional[Dict[str, str]] = None,
+        ignored_columns: Optional[List[str]] = None,
+        merge_metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Profile any uploaded CSV dynamically, preserve raw columns, and run compatible ML/analytics."""
+        if df_raw.empty:
+            raise ValueError("Uploaded dataset contains zero rows.")
         raw_df = df_raw.drop_duplicates().reset_index(drop=True)
+        # Auto-aggregate if single file is transaction-level
+        if not merge_metadata:
+            raw_df, auto_meta = merge_related_datasets({filename: raw_df})
+            if auto_meta.get("mode") == "transaction_aggregated":
+                merge_metadata = auto_meta
+        raw_df = compute_rfm_scores(raw_df)
         dataset_id = make_dataset_id(filename, len(raw_df), list(raw_df.columns))
         profile = build_dataset_profile(
             raw_df,
@@ -610,6 +622,8 @@ class RetentionIQEngine:
             filename=filename,
             explicit_industry=industry,
             manual_mapping=manual_mapping,
+            ignored_columns=ignored_columns,
+            merge_metadata=merge_metadata,
         )
         resolved_industry = profile["industry"]
 
@@ -688,23 +702,43 @@ class RetentionIQEngine:
         cat_cols = [c for c in profile["categorical_driver_columns"] if c in work.columns and c != profile.get("target_column")]
 
         X_frame = pd.DataFrame(index=work.index)
+        valid_num_cols: List[str] = []
         for c in num_cols:
-            X_frame[c] = clean_numeric_series(work[c]).fillna(0.0)
-        for c in cat_cols:
-            X_frame[c] = work[c].fillna("Missing").astype(str)
+            s = clean_numeric_series(work[c])
+            if s.notna().any():
+                med = float(s.median())
+                X_frame[c] = s.fillna(med)
+                valid_num_cols.append(c)
 
-        if X_frame.shape[1] == 0:
+        valid_cat_cols: List[str] = []
+        for c in cat_cols:
+            s = work[c].fillna("Missing").astype(str)
+            if s.nunique(dropna=True) >= 1:
+                X_frame[c] = s
+                valid_cat_cols.append(c)
+
+        transformers: List[Tuple[str, Any, List[str]]] = []
+        if valid_num_cols:
+            transformers.append(("num", StandardScaler(), valid_num_cols))
+        if valid_cat_cols:
+            transformers.append(("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), valid_cat_cols))
+
+        if not transformers:
+            # Safe fallback when dataset contains only IDs/text/dates (never triggers empty-array NumPy error)
             X_frame["_row_index"] = np.arange(len(work), dtype=float)
-            num_cols = ["_row_index"]
+            valid_num_cols = ["_row_index"]
+            transformers.append(("num", StandardScaler(), valid_num_cols))
+
+        num_cols = valid_num_cols
+        cat_cols = valid_cat_cols
 
         dyn_pre = ColumnTransformer(
-            transformers=[
-                ("num", StandardScaler(), num_cols) if num_cols else ("num", "drop", []),
-                ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), cat_cols) if cat_cols else ("cat", "drop", []),
-            ],
+            transformers=transformers,
             remainder="drop",
         )
-        X_trans = dyn_pre.fit_transform(X_frame)
+        X_trans = np.asarray(dyn_pre.fit_transform(X_frame), dtype=float)
+        if X_trans.ndim == 1:
+            X_trans = X_trans.reshape(-1, 1)
 
         has_target = bool(profile["has_valid_target"])
         target_col = profile.get("target_column")

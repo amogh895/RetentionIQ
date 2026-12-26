@@ -90,7 +90,35 @@ export interface DatasetProfile {
   customer_identifier?: string | null;
   target_column?: string | null;
   has_valid_target: boolean;
-  feature_mapping: Record<string, { source_column: string; match_type: string; confidence: number; column_type: string }>;
+  feature_mapping: Record<string, { source_column: string; match_type: string; confidence: number; column_type: string; status?: string }>;
+  mapping_preview?: Array<{
+    column: string;
+    detected_type: string;
+    concept: string | null;
+    concept_label: string;
+    confidence: number;
+    status: string;
+    alternatives: Array<{ concept: string; label: string; confidence: number }>;
+  }>;
+  granularity?: string;
+  granularity_info?: {
+    granularity: string;
+    unique_customers: number;
+    avg_rows_per_customer: number;
+    reason: string;
+  };
+  ignored_columns?: string[];
+  capability_matrix?: Record<
+    string,
+    {
+      capability: string;
+      required_features: string[];
+      available: boolean;
+      status: string;
+      missing_requirements: string[];
+      execution_status: string;
+    }
+  >;
   ambiguous_mappings: string[];
   available_capabilities: string[];
   unavailable_capabilities: Record<string, string>;

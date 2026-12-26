@@ -2,7 +2,7 @@ import io
 import json
 import re
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import List, Optional
 
 import pandas as pd
 from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
@@ -474,6 +474,144 @@ def get_overview(
         if org is not None and org.industry:
             eng.bundle["industry"] = org.industry
     return eng.get_overview(active_model=model_name)
+
+
+from backend.dataset_normalizer import merge_related_datasets
+from backend.dataset_profiler import build_dataset_profile, detect_file_relationships, make_dataset_id
+
+
+def _parse_uploaded_table(raw_bytes: bytes, filename: str) -> pd.DataFrame:
+    low = (filename or "").lower()
+    if low.endswith(".csv"):
+        return pd.read_csv(io.BytesIO(raw_bytes))
+    if low.endswith((".xlsx", ".xls")):
+        try:
+            return pd.read_excel(io.BytesIO(raw_bytes))
+        except ImportError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Excel support requires 'openpyxl'. Please upload a .csv file or install openpyxl.",
+            ) from exc
+    raise HTTPException(status_code=400, detail="Please upload a valid .csv or .xlsx file.")
+
+
+@api_router.post("/dataset/preview")
+async def preview_dataset_schema(
+    files: List[UploadFile] = File(...),
+    industry: str = Form("Auto"),
+    ctx: TenantContext = Depends(require_roles(["admin", "manager", "analyst"])),
+):
+    """Profile one or more uploaded CSV/Excel files and return a schema-mapping preview without modifying workspace."""
+    if not files:
+        raise HTTPException(status_code=400, detail="Please select at least one CSV/Excel file.")
+    named_dfs: dict[str, pd.DataFrame] = {}
+    for f in files:
+        raw_bytes = await f.read()
+        if len(raw_bytes) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail=f"File '{f.filename}' exceeds 20 MB limit.")
+        df = _parse_uploaded_table(raw_bytes, f.filename or "upload.csv")
+        if len(df) == 0:
+            raise HTTPException(status_code=400, detail=f"File '{f.filename}' contains zero rows.")
+        named_dfs[f.filename or f"file_{len(named_dfs) + 1}.csv"] = df
+
+    relationships = detect_file_relationships(named_dfs)
+    merged_df, merge_meta = await run_in_threadpool(merge_related_datasets, named_dfs)
+    combined_name = " + ".join(named_dfs.keys()) if len(named_dfs) > 1 else next(iter(named_dfs.keys()))
+    dataset_id = make_dataset_id(combined_name, len(merged_df), list(merged_df.columns))
+    profile = build_dataset_profile(
+        merged_df,
+        dataset_id=dataset_id,
+        org_id=ctx.org_id,
+        filename=combined_name,
+        explicit_industry=industry,
+        merge_metadata=merge_meta,
+    )
+    return {
+        "filename": combined_name,
+        "files": [
+            {"filename": n, "rows": int(len(d)), "columns": list(d.columns)}
+            for n, d in named_dfs.items()
+        ],
+        "relationships": relationships,
+        "merge_metadata": merge_meta,
+        "profile": profile,
+    }
+
+
+@api_router.post("/dataset/upload-multi")
+async def upload_multi_dataset(
+    files: List[UploadFile] = File(...),
+    industry: str = Form("Auto"),
+    retrain_mode: str = Form("evaluate_only"),
+    join_key: Optional[str] = Form(None),
+    manual_mapping_json: Optional[str] = Form(None),
+    ignored_columns_json: Optional[str] = Form(None),
+    ctx: TenantContext = Depends(require_roles(["admin", "manager", "analyst"])),
+    db: Session = Depends(get_db),
+):
+    """Ingest one or more related CSV/Excel files with optional join key, manual mappings, and ignored columns."""
+    if not files:
+        raise HTTPException(status_code=400, detail="Please upload at least one file.")
+    manual_mapping: Optional[dict] = None
+    if manual_mapping_json:
+        try:
+            parsed = json.loads(manual_mapping_json)
+            if isinstance(parsed, dict):
+                manual_mapping = {str(k): str(v) for k, v in parsed.items() if v}
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="Invalid manual_mapping_json payload.")
+
+    ignored_columns: Optional[list] = None
+    if ignored_columns_json:
+        try:
+            parsed_ign = json.loads(ignored_columns_json)
+            if isinstance(parsed_ign, list):
+                ignored_columns = [str(x) for x in parsed_ign if x]
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="Invalid ignored_columns_json payload.")
+
+    named_dfs: dict[str, pd.DataFrame] = {}
+    for f in files:
+        raw_bytes = await f.read()
+        if len(raw_bytes) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail=f"File '{f.filename}' exceeds 20 MB limit.")
+        df = _parse_uploaded_table(raw_bytes, f.filename or "upload.csv")
+        if len(df) == 0:
+            raise HTTPException(status_code=400, detail=f"File '{f.filename}' contains zero rows.")
+        named_dfs[f.filename or f"file_{len(named_dfs) + 1}.csv"] = df
+
+    try:
+        merged_df, merge_meta = await run_in_threadpool(merge_related_datasets, named_dfs, join_key or None)
+        combined_name = " + ".join(named_dfs.keys()) if len(named_dfs) > 1 else next(iter(named_dfs.keys()))
+        engine = get_engine(ctx.org_id)
+        await run_in_threadpool(
+            engine.load_custom_csv,
+            merged_df,
+            combined_name,
+            industry,
+            retrain_mode,
+            manual_mapping,
+            ignored_columns,
+            merge_meta,
+        )
+        ov = engine.get_overview()
+        _record_ingestion(db, ctx.org_id, ov)
+        record_audit_log(
+            db,
+            ctx.org_id,
+            ctx.user_id,
+            "dataset.upload_multi",
+            "dataset",
+            combined_name,
+            {"files": list(named_dfs.keys()), "mode": merge_meta.get("mode"), "rows": len(merged_df)},
+        )
+        return JSONResponse(content=ov)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to process uploaded dataset(s): {exc}")
 
 
 @api_router.post("/dataset/upload")
@@ -965,6 +1103,7 @@ def generate_workflow_for_customer(
     industry = engine.bundle.get("industry", "Telecom")
     dataset_id = (engine.bundle.get("dataset_profile") or {}).get("dataset_id", "")
     currency_sym = (engine.bundle.get("currency") or {}).get("symbol", "$")
+    prof = engine.bundle.get("dataset_profile") or {}
     agent_out = run_retention_agent_workflow(
         rec,
         industry=industry,
@@ -973,6 +1112,9 @@ def generate_workflow_for_customer(
         dataset_id=dataset_id,
         currency_symbol=currency_sym,
         has_ground_truth=bool(engine.bundle.get("has_ground_truth", True)),
+        dataset_schema=prof.get("detected_columns", list(raw_attrs.keys())[:30]),
+        canonical_mappings={k: v.get("source_column", "") for k, v in (prof.get("feature_mapping") or {}).items()},
+        available_capabilities=prof.get("available_capabilities", []),
     )
 
     wf = WorkflowApproval(

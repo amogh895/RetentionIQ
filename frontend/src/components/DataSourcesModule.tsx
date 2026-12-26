@@ -102,6 +102,25 @@ export default function DataSourcesModule({ overview, userRole = 'admin', onOver
       onSuccess: () => notify('Column mapping updated and re-analysed', 'success'),
     });
   };
+  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [previewData, setPreviewData] = useState<{
+    filename: string;
+    files: Array<{ filename: string; rows: number; columns: string[] }>;
+    relationships: Array<{
+      left_file: string;
+      left_key: string;
+      right_file: string;
+      right_key: string;
+      matched_values: number;
+      overlap_pct: number;
+    }>;
+    merge_metadata: Record<string, unknown>;
+    profile: import('@/lib/types').DatasetProfile;
+  } | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewMapping, setPreviewMapping] = useState<Record<string, string>>({});
+  const [previewIgnored, setPreviewIgnored] = useState<string[]>([]);
+  const [selectedJoinKey, setSelectedJoinKey] = useState<string>('');
   const [dragActive, setDragActive] = useState(false);
   const [error, setError] = useState('');
   const [registry, setRegistry] = useState<ModelRegistryItem[]>([]);
@@ -153,45 +172,79 @@ export default function DataSourcesModule({ overview, userRole = 'admin', onOver
     loadMetadata();
   }, [overview.dataset]);
 
-  const handleFullUpload = async (file: File) => {
+  const handlePreviewFiles = async (fileList: File[]) => {
+    if (!fileList.length) return;
     setError('');
+    setPendingFiles(fileList);
+    setPreviewLoading(true);
+    try {
+      const prev = await api.previewDataset(fileList, selectedIndustry);
+      setPreviewData(prev);
+      const initMap: Record<string, string> = {};
+      Object.entries(prev.profile.feature_mapping || {}).forEach(([concept, info]) => {
+        initMap[info.source_column] = concept;
+      });
+      setPreviewMapping(initMap);
+      setPreviewIgnored([]);
+      setSelectedJoinKey(prev.relationships?.[0]?.left_key || '');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to preview uploaded schema.');
+      setPreviewData(null);
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const handleConfirmPreviewUpload = async () => {
+    if (!pendingFiles.length) return;
+    setError('');
+    const manualMapping: Record<string, string> = {};
+    Object.entries(previewMapping).forEach(([col, concept]) => {
+      if (concept && !previewIgnored.includes(col)) {
+        manualMapping[concept] = col;
+      }
+    });
     await runProcess({
       title: 'Analysing Your Customer Data',
       description:
-        'RetentionIQ is validating your dataset, running predictive intelligence, discovering segments, and computing revenue exposure.',
+        'RetentionIQ is normalizing your schema, checking data quality, running compatible ML/analytics, and updating your workspace.',
       completionTitle: 'Your Customer Intelligence Report Is Ready',
       actionLabel: 'Explore Updated Workspace',
       stages: [
-        'Uploading customer records',
-        'Validating industry schema & quality',
+        'Normalizing schema & joining files',
+        'Validating data quality & capabilities',
         'Preparing behavioural features',
-        'Running predictive & deep learning models',
-        'Identifying customer segments & anomalies',
-        'Generating explainable AI & revenue exposure',
+        'Running compatible models & segmentation',
+        'Updating workspace intelligence',
       ],
       task: async ({ setStage }) => {
-        setStage(0, `Uploading ${file.name} (${(file.size / 1024).toFixed(1)} KB)...`);
-        const ov = await api.uploadDataset(file, selectedIndustry, retrainMode);
-        setStage(5, 'Refreshing MLOps registry & drift metrics...');
+        setStage(0, `Processing ${pendingFiles.length} file(s)...`);
+        const ov = await api.uploadMultiDataset(pendingFiles, selectedIndustry, retrainMode, {
+          joinKey: selectedJoinKey || undefined,
+          manualMapping,
+          ignoredColumns: previewIgnored,
+        });
+        setStage(4, 'Refreshing MLOps registry & drift metrics...');
         onOverviewUpdate(ov);
         await loadMetadata();
+        setPreviewData(null);
+        setPendingFiles([]);
         return {
           result: ov,
           summaryMetrics: [
             { label: 'Customers Analysed', value: ov.sample_size_total.toLocaleString() },
-            { label: 'Churn Rate', value: `${(ov.baseline_churn_rate * 100).toFixed(1)}%` },
-            {
-              label: 'Segments',
-              value: String(ov.analytics?.segments?.length || 0),
-            },
-            {
-              label: 'Revenue at Risk',
-              value: formatMoney(Math.round(ov.analytics?.clv_summary?.total_revenue_at_risk || 0)),
-            },
+            { label: 'Industry', value: ov.industry },
+            { label: 'Segments', value: String(ov.analytics?.segments?.length || 0) },
+            { label: 'Labeled Target', value: ov.has_ground_truth ? 'Yes' : 'No' },
           ],
         };
       },
+      onSuccess: () => notify('Schema confirmed and workspace updated', 'success'),
     });
+  };
+
+  const handleFullUpload = async (file: File) => {
+    await handlePreviewFiles([file]);
   };
 
   const handleSwitchIndustrySample = async (ind: string) => {
@@ -358,8 +411,8 @@ export default function DataSourcesModule({ overview, userRole = 'admin', onOver
             onDrop={(e) => {
               e.preventDefault();
               setDragActive(false);
-              const f = e.dataTransfer.files?.[0];
-              if (f) void handleFullUpload(f);
+              const list = Array.from(e.dataTransfer.files || []);
+              if (list.length) void handlePreviewFiles(list);
             }}
             className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-7 text-center transition cursor-pointer ${
               dragActive
@@ -369,18 +422,22 @@ export default function DataSourcesModule({ overview, userRole = 'admin', onOver
           >
             <UploadCloud className="w-8 h-8 text-indigo-500 mb-2" />
             <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-              Drop customer CSV here or click to browse
+              {previewLoading
+                ? 'Profiling uploaded schema...'
+                : 'Drop one or more CSV/Excel files here or click to browse'}
             </span>
             <span className="text-[11px] text-slate-400 mt-1">
-              Supports Telecom, SaaS, E-commerce, Banking, and EdTech schemas
+              Supports customer-level, transaction-level, and multi-file schemas across any industry
             </span>
             <input
               type="file"
-              accept=".csv"
+              accept=".csv,.xlsx,.xls"
+              multiple
               className="hidden"
               onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) void handleFullUpload(f);
+                const list = Array.from(e.target.files || []);
+                if (list.length) void handlePreviewFiles(list);
+                e.currentTarget.value = '';
               }}
             />
           </label>
@@ -464,6 +521,165 @@ export default function DataSourcesModule({ overview, userRole = 'admin', onOver
           </div>
         </InteractiveCard>
       </div>
+
+      {/* Intelligent Schema-Mapping Preview (Pre-Ingestion) */}
+      {previewData && (
+        <InteractiveCard className="p-5 sm:p-6 space-y-4 border-indigo-300 dark:border-indigo-700" hoverable={false}>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-indigo-600" />
+                Schema-Mapping Preview &mdash; {previewData.filename}
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Detected <strong>{previewData.profile.industry}</strong> ({Math.round((previewData.profile.industry_confidence || 0) * 100)}% confidence)
+                &bull; Granularity: <strong>{(previewData.profile.granularity || 'customer_level').replace(/_/g, ' ')}</strong>
+                &bull; {previewData.profile.data_quality_report.clean_rows.toLocaleString()} rows
+                &bull; {previewData.profile.currency.code} ({previewData.profile.currency.symbol})
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setPreviewData(null);
+                  setPendingFiles([]);
+                }}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmPreviewUpload()}
+                className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+              >
+                Confirm &amp; Analyse Dataset
+              </button>
+            </div>
+          </div>
+
+          {previewData.relationships.length > 0 && (
+            <div className="rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 p-3 text-xs flex flex-wrap items-center gap-3">
+              <span className="font-semibold text-indigo-800 dark:text-indigo-200">
+                Multi-File Relationship Detected:
+              </span>
+              <select
+                value={selectedJoinKey}
+                onChange={(e) => setSelectedJoinKey(e.target.value)}
+                className="rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs"
+              >
+                {previewData.relationships.map((r, i) => (
+                  <option key={i} value={r.left_key}>
+                    {r.left_file}.{r.left_key} ↔ {r.right_file}.{r.right_key} ({r.overlap_pct}% match)
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="overflow-x-auto max-h-[340px] overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-xl">
+            <table className="w-full text-xs text-left">
+              <thead className="sticky top-0 bg-slate-50 dark:bg-slate-900 text-[11px] uppercase text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                <tr>
+                  <th className="py-2 px-3">Original Column</th>
+                  <th className="py-2 px-3">Type</th>
+                  <th className="py-2 px-3">Business Concept</th>
+                  <th className="py-2 px-3">Confidence</th>
+                  <th className="py-2 px-3">Status</th>
+                  <th className="py-2 px-3 text-center">Ignore</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {(previewData.profile.mapping_preview || []).map((row) => {
+                  const ignored = previewIgnored.includes(row.column);
+                  const currentConcept = ignored ? '' : (previewMapping[row.column] ?? row.concept ?? '');
+                  return (
+                    <tr key={row.column} className={ignored ? 'opacity-50' : ''}>
+                      <td className="py-2 px-3 font-mono font-semibold text-slate-800 dark:text-slate-200">
+                        {row.column}
+                      </td>
+                      <td className="py-2 px-3 text-slate-500">{row.detected_type}</td>
+                      <td className="py-2 px-3">
+                        <select
+                          disabled={ignored}
+                          value={currentConcept}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setPreviewMapping((prev) => ({ ...prev, [row.column]: val }));
+                          }}
+                          className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                        >
+                          <option value="">Unmapped (Preserved)</option>
+                          {SEMANTIC_CONCEPTS.map((c) => (
+                            <option key={c.key} value={c.key}>
+                              {c.label}
+                            </option>
+                          ))}
+                          <option value="order_id">Order / Transaction ID</option>
+                          <option value="transaction_date">Transaction / Order Date</option>
+                          <option value="treatment_flag">Campaign Treatment Flag</option>
+                        </select>
+                      </td>
+                      <td className="py-2 px-3 font-mono">
+                        {row.confidence > 0 ? `${Math.round(row.confidence * 100)}%` : '—'}
+                      </td>
+                      <td className="py-2 px-3">
+                        <StatusIndicator
+                          label={
+                            ignored
+                              ? 'Ignored'
+                              : row.status === 'auto_accepted'
+                                ? 'Auto'
+                                : row.status === 'needs_confirmation'
+                                  ? 'Confirm'
+                                  : row.status === 'manual'
+                                    ? 'Manual'
+                                    : 'Preserved'
+                          }
+                          tone={
+                            ignored
+                              ? 'neutral'
+                              : row.status === 'auto_accepted' || row.status === 'manual'
+                                ? 'success'
+                                : row.status === 'needs_confirmation'
+                                  ? 'warning'
+                                  : 'neutral'
+                          }
+                        />
+                      </td>
+                      <td className="py-2 px-3 text-center">
+                        <input
+                          type="checkbox"
+                          checked={ignored}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setPreviewIgnored((prev) =>
+                              checked ? [...prev, row.column] : prev.filter((c) => c !== row.column)
+                            );
+                          }}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="flex flex-wrap gap-2 text-[11px]">
+            <span className="font-semibold text-slate-600 dark:text-slate-300">Available capabilities:</span>
+            {previewData.profile.available_capabilities.map((cap) => (
+              <span
+                key={cap}
+                className="px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"
+              >
+                {cap.replace(/_/g, ' ')}
+              </span>
+            ))}
+          </div>
+        </InteractiveCard>
+      )}
 
       {/* MLOps Registry & Drift Monitoring */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
