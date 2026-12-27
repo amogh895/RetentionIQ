@@ -48,9 +48,19 @@ def test_langgraph_workflow_generation_and_idempotent_approval():
 
         dec = client.post(f"/api/v1/workflows/{wf_id}/decision", headers=hdr, json={"decision": "approve"})
         assert dec.status_code == 200
-        assert dec.json()["status"] == "approved_executed"
+        assert dec.json()["status"] in {"approved_executed", "approved_simulated"}
         assert len(dec.json()["integrations"]) == 3
 
-        outcome = client.post(f"/api/v1/workflows/{wf_id}/outcome", headers=hdr, json={"outcome": "retained"})
+        outcome = client.post(
+            f"/api/v1/workflows/{wf_id}/outcome",
+            headers=hdr,
+            json={
+                "outcome": "retained",
+                "outcome_evidence": "Invoice #INV-2026-01 paid",
+                "outcome_source": "billing_system",
+            },
+        )
         assert outcome.status_code == 200
         assert outcome.json()["outcome"] == "retained"
+        assert outcome.json()["outcome_evidence"] == "Invoice #INV-2026-01 paid"
+        assert outcome.json()["outcome_date"] is not None

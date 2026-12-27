@@ -94,11 +94,19 @@ export const api = {
     full_name: string;
     organization_name: string;
     industry: string;
+    currency_code?: string;
   }) =>
     request<{ access_token: string; token_type: string; user: AuthUser }>('/api/v1/auth/register', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+    }),
+
+  updateOrgCurrency: (currency_code: string) =>
+    request<{ code: string; symbol: string }>('/api/v1/orgs/currency', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ currency_code }),
     }),
 
   login: (payload: { email: string; password: string; org_id?: number }) =>
@@ -287,18 +295,22 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  workflows: () =>
+  workflows: (includeArchived = false) =>
     request<{
+      active_dataset_id?: string;
+      archived_count?: number;
       stats: {
         total: number;
         pending_approval: number;
         approved_executed: number;
+        approved_real_dispatched?: number;
+        approved_mock_simulated?: number;
         retained_outcomes: number;
         churned_outcomes: number;
         retention_success_rate_pct: number;
       };
       items: WorkflowItem[];
-    }>('/api/v1/workflows'),
+    }>(`/api/v1/workflows${includeArchived ? '?include_archived=true' : ''}`),
 
   generateWorkflow: (customerId: string) =>
     request<WorkflowItem>(`/api/v1/workflows/generate/${encodeURIComponent(customerId)}`, {
@@ -317,11 +329,16 @@ export const api = {
       body: JSON.stringify({ decision, edited_subject, edited_message }),
     }),
 
-  updateWorkflowOutcome: (workflowId: number, outcome: 'retained' | 'churned') =>
+  updateWorkflowOutcome: (
+    workflowId: number,
+    outcome: 'retained' | 'churned',
+    outcome_evidence?: string,
+    outcome_source?: string
+  ) =>
     request<WorkflowItem>(`/api/v1/workflows/${workflowId}/outcome`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ outcome }),
+      body: JSON.stringify({ outcome, outcome_evidence, outcome_source }),
     }),
 
   integrationEvents: () => request<IntegrationEventItem[]>('/api/v1/integrations/events'),

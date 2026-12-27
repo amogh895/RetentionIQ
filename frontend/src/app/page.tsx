@@ -205,15 +205,44 @@ function RetentionIQWorkspace() {
             </div>
 
             {overview && (
-              <StatusIndicator
-                label={
-                  hasData
-                    ? `${overview.industry} • ${overview.sample_size_total.toLocaleString()} Accounts (${overview.currency?.code || 'USD'})`
-                    : `${overview.industry} • Awaiting Dataset`
-                }
-                tone={hasData ? 'success' : 'warning'}
-                pulse={hasData}
-              />
+              <div className="flex items-center gap-2 flex-wrap">
+                <StatusIndicator
+                  label={
+                    hasData
+                      ? `${overview.industry} • ${overview.sample_size_total.toLocaleString()} Accounts`
+                      : `${overview.industry} • Awaiting Dataset`
+                  }
+                  tone={hasData ? 'success' : 'warning'}
+                  pulse={hasData}
+                />
+                {(user.role === 'admin' || user.role === 'manager') ? (
+                  <select
+                    aria-label="Organization currency"
+                    value={overview.currency?.code || 'USD'}
+                    onChange={async (e) => {
+                      const code = e.target.value;
+                      try {
+                        const updated = await api.updateOrgCurrency(code);
+                        setOverview((prev) => (prev ? { ...prev, currency: updated } : prev));
+                        notify(`Workspace currency set to ${updated.code} (${updated.symbol})`, 'success');
+                      } catch (err) {
+                        notify(err instanceof Error ? err.message : 'Could not update currency', 'error');
+                      }
+                    }}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    {['INR', 'USD', 'EUR', 'GBP', 'AUD', 'CAD', 'SGD', 'AED', 'JPY'].map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    {overview.currency?.code || 'USD'}
+                  </span>
+                )}
+              </div>
             )}
           </div>
 

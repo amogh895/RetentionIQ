@@ -18,10 +18,15 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
     total: 0,
     pending_approval: 0,
     approved_executed: 0,
+    approved_real_dispatched: 0,
+    approved_mock_simulated: 0,
     retained_outcomes: 0,
     churned_outcomes: 0,
     retention_success_rate_pct: 0,
   });
+  const [archivedCount, setArchivedCount] = useState(0);
+  const [showArchived, setShowArchived] = useState(false);
+  const [evidenceDrafts, setEvidenceDrafts] = useState<Record<number, { evidence: string; source: string }>>({});
   const [workflows, setWorkflows] = useState<WorkflowItem[]>([]);
   const [integrationEvents, setIntegrationEvents] = useState<IntegrationEventItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -30,11 +35,21 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
 
   const canApprove = userRole === 'admin' || userRole === 'manager';
 
-  const loadWorkflows = async () => {
+  const loadWorkflows = async (includeArchived = showArchived) => {
     setLoading(true);
     try {
-      const [res, evs] = await Promise.all([api.workflows(), api.integrationEvents()]);
-      setStats(res.stats);
+      const [res, evs] = await Promise.all([api.workflows(includeArchived), api.integrationEvents()]);
+      setStats({
+        total: res.stats.total,
+        pending_approval: res.stats.pending_approval,
+        approved_executed: res.stats.approved_executed,
+        approved_real_dispatched: res.stats.approved_real_dispatched || 0,
+        approved_mock_simulated: res.stats.approved_mock_simulated || 0,
+        retained_outcomes: res.stats.retained_outcomes,
+        churned_outcomes: res.stats.churned_outcomes,
+        retention_success_rate_pct: res.stats.retention_success_rate_pct,
+      });
+      setArchivedCount(res.archived_count || 0);
       setWorkflows(res.items);
       setIntegrationEvents(evs);
       const map: Record<number, { subject: string; message: string }> = {};
@@ -48,8 +63,9 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
   };
 
   useEffect(() => {
-    loadWorkflows();
-  }, []);
+    void loadWorkflows(showArchived);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showArchived]);
 
   const handleDecision = async (w: WorkflowItem, decision: 'approve' | 'reject') => {
     const ed = edits[w.id];
@@ -97,11 +113,21 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
   };
 
   const handleOutcome = async (id: number, outcome: 'retained' | 'churned') => {
+    const draft = evidenceDrafts[id] || { evidence: '', source: '' };
+    if (!draft.evidence.trim()) {
+      notify('Please enter brief outcome evidence before marking retained/churned.', 'info');
+      return;
+    }
     setBusyId(id);
     try {
-      await api.updateWorkflowOutcome(id, outcome);
+      await api.updateWorkflowOutcome(
+        id,
+        outcome,
+        draft.evidence.trim(),
+        draft.source.trim() || 'manual_manager_verification'
+      );
       await loadWorkflows();
-      notify(`Outcome recorded as ${outcome}`, outcome === 'retained' ? 'success' : 'info');
+      notify(`Outcome recorded as ${outcome} with evidence`, outcome === 'retained' ? 'success' : 'info');
     } finally {
       setBusyId(null);
     }
@@ -119,11 +145,11 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
           icon={Bot}
         />
         <AnimatedKpi
-          label="Approved & Executed"
+          label="Approved Workflows"
           value={stats.approved_executed}
-          subtitle="CRM, Email & n8n dispatches"
-          badgeText="Automated"
-          badgeTone="indigo"
+          subtitle={`${stats.approved_real_dispatched} real • ${stats.approved_mock_simulated} simulated (mock)`}
+          badgeText={stats.approved_real_dispatched > 0 ? 'Dispatched' : 'Mock Only'}
+          badgeTone={stats.approved_real_dispatched > 0 ? 'indigo' : 'amber'}
           icon={Send}
         />
         <AnimatedKpi
@@ -156,14 +182,28 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
               Review agent reasoning, edit outreach copy, and approve before any external action runs.
             </p>
           </div>
-          {loading && <Loader2 className="w-4 h-4 text-indigo-600 animate-spin" />}
+          <div className="flex items-center gap-3">
+            {archivedCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowArchived((v) => !v)}
+                className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+              >
+                {showArchived ? 'Hide' : 'Show'} {archivedCount} from previous dataset(s)
+              </button>
+            )}
+            {loading && <Loader2 className="w-4 h-4 text-indigo-600 animate-spin" />}
+          </div>
         </div>
 
         {workflows.map((w) => {
           const isPending = w.status === 'pending_approval';
-          const isApproved = w.status === 'approved_executed';
+          const isApproved = w.status === 'approved_executed' || w.status === 'approved_simulated';
+          const isSimulated = w.status === 'approved_simulated' || w.is_mock_execution;
+          const isHeuristic = w.score_type === 'behavioral_priority_index_heuristic';
           const busy = busyId === w.id;
           const ed = edits[w.id] || { subject: w.draft_subject, message: w.draft_message };
+          const evDraft = evidenceDrafts[w.id] || { evidence: '', source: '' };
 
           return (
             <InteractiveCard key={w.id} className="p-5 sm:p-6 space-y-4" hoverable={false}>
@@ -174,16 +214,31 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
                   </span>
                   <StatusIndicator
                     label={w.segment_name}
-                    tone={w.risk_score_pct >= 45 ? 'critical' : 'warning'}
+                    tone={w.risk_score_pct >= 65 ? 'critical' : 'warning'}
                   />
                   <span className="text-xs font-mono text-slate-500">
-                    {w.risk_score_pct.toFixed(1)}% churn risk
+                    {isHeuristic
+                      ? `Behavioral Risk: ${w.risk_score_pct.toFixed(0)}/100 (heuristic)`
+                      : `${w.risk_score_pct.toFixed(1)}% churn risk (ML)`}
                   </span>
+                  {w.dataset_id && (
+                    <span className="text-[10px] font-mono text-slate-400">
+                      ds:{w.dataset_id.slice(0, 8)}
+                    </span>
+                  )}
                 </div>
 
                 <StatusIndicator
-                  label={w.status.replace('_', ' ')}
-                  tone={isPending ? 'warning' : isApproved ? 'success' : 'neutral'}
+                  label={
+                    isPending
+                      ? 'awaiting approval'
+                      : isSimulated
+                        ? 'approved (mock simulated)'
+                        : isApproved
+                          ? 'approved & dispatched'
+                          : w.status.replace('_', ' ')
+                  }
+                  tone={isPending ? 'warning' : isSimulated ? 'info' : isApproved ? 'success' : 'neutral'}
                   pulse={isPending}
                 />
               </div>
@@ -249,14 +304,27 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
 
               {/* Actions */}
               <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-                <div className="text-[11px] text-slate-500">
-                  Outcome:{' '}
-                  <strong className="text-slate-800 dark:text-slate-200">
-                    {w.outcome || 'pending'}
-                  </strong>
+                <div className="text-[11px] text-slate-500 space-y-0.5">
+                  <div>
+                    Outcome:{' '}
+                    <strong className="text-slate-800 dark:text-slate-200">
+                      {w.outcome || 'pending'}
+                    </strong>
+                    {isSimulated && (
+                      <span className="ml-2 text-amber-600 dark:text-amber-400">
+                        (No real external message was sent — mock connector only)
+                      </span>
+                    )}
+                  </div>
+                  {w.outcome_evidence && (
+                    <div className="text-[10px] text-slate-400">
+                      Evidence: {w.outcome_evidence} • Source: {w.outcome_source || 'manual'}
+                      {w.outcome_date ? ` • ${w.outcome_date.slice(0, 10)}` : ''}
+                    </div>
+                  )}
                 </div>
 
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {isPending && canApprove && (
                     <>
                       <button
@@ -279,6 +347,18 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
                   )}
                   {isApproved && canApprove && (
                     <>
+                      <input
+                        type="text"
+                        placeholder="Outcome evidence (e.g., renewal invoice / order ID)"
+                        value={evDraft.evidence}
+                        onChange={(e) =>
+                          setEvidenceDrafts((p) => ({
+                            ...p,
+                            [w.id]: { ...evDraft, evidence: e.target.value },
+                          }))
+                        }
+                        className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-[11px] w-60"
+                      />
                       <button
                         type="button"
                         disabled={busy}
@@ -329,8 +409,18 @@ export default function AiAutomationModule({ userRole = 'admin' }: { userRole?: 
                     <td className="py-2 px-3 font-mono">{ev.event_type}</td>
                     <td className="py-2 px-3">
                       <StatusIndicator
-                        label={ev.status}
-                        tone={ev.status === 'failed' ? 'critical' : 'success'}
+                        label={
+                          ev.status === 'mock_executed'
+                            ? 'simulated (mock — not delivered)'
+                            : ev.status
+                        }
+                        tone={
+                          ev.status === 'failed'
+                            ? 'critical'
+                            : ev.status === 'mock_executed'
+                              ? 'warning'
+                              : 'success'
+                        }
                       />
                     </td>
                     <td className="py-2 px-3 font-mono">{ev.attempts}</td>

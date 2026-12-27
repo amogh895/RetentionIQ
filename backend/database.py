@@ -40,8 +40,16 @@ class Base(DeclarativeBase):
 
 def init_db() -> None:
     from backend import db_models  # noqa: F401
+    from sqlalchemy import inspect
 
     Base.metadata.create_all(bind=engine)
+    # Safe additive column migration for existing SQLite / PostgreSQL databases
+    insp = inspect(engine)
+    if insp.has_table("organizations"):
+        cols = {c["name"] for c in insp.get_columns("organizations")}
+        if "currency_code" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE organizations ADD COLUMN currency_code VARCHAR(8)"))
 
 
 def set_tenant_rls_context(db: Session, org_id: int) -> None:

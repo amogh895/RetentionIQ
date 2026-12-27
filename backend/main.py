@@ -30,12 +30,14 @@ from backend.integrations import integration_dispatcher, list_org_integration_ev
 from backend.ml_engine import engineer_features, get_engine
 from backend.mlops import promote_or_rollback_model, register_model_version
 from backend.observability import ObservabilityAndSecurityMiddleware, metrics_collector
+from backend.data_quality import CURRENCY_CATALOG
 from backend.schemas import (
     CampaignCreate,
     CustomerInput,
     DynamicPredictRequest,
     LoginRequest,
     MembershipCreateRequest,
+    OrgCurrencyUpdateRequest,
     PredictionResponse,
     RegisterRequest,
     RemapDatasetRequest,
@@ -290,7 +292,12 @@ def register_org_and_user(
         idx += 1
         slug = f"{base_slug}-{idx}"
 
-    org = Organization(name=req.organization_name.strip(), slug=slug, industry=req.industry)
+    org = Organization(
+        name=req.organization_name.strip(),
+        slug=slug,
+        industry=req.industry,
+        currency_code=req.currency_code,
+    )
     user = User(email=email, full_name=req.full_name.strip(), password_hash=hash_password(req.password))
     db.add_all([org, user])
     db.commit()
@@ -459,6 +466,23 @@ def add_org_member(
     return {"user_id": user.id, "email": user.email, "full_name": user.full_name, "role": req.role}
 
 
+@api_router.patch("/orgs/currency")
+def update_org_currency(
+    req: OrgCurrencyUpdateRequest,
+    ctx: TenantContext = Depends(require_roles(["admin", "manager"])),
+    db: Session = Depends(get_db),
+):
+    org = db.execute(select(Organization).where(Organization.id == ctx.org_id)).scalar_one_or_none()
+    if org is None:
+        raise HTTPException(status_code=404, detail="Organization not found.")
+    org.currency_code = req.currency_code
+    db.commit()
+    eng = get_engine(ctx.org_id)
+    eng.bundle["currency"] = {"code": req.currency_code, "symbol": CURRENCY_CATALOG[req.currency_code]}
+    record_audit_log(db, ctx.org_id, ctx.user_id, "org.currency_updated", "organization", str(org.id), {"currency_code": req.currency_code})
+    return {"code": req.currency_code, "symbol": CURRENCY_CATALOG[req.currency_code]}
+
+
 # ==============================================================================
 # TENANT-ISOLATED OVERVIEW, DATA INGESTION & PREDICTIONS
 # ==============================================================================
@@ -469,11 +493,17 @@ def get_overview(
     db: Session = Depends(get_db),
 ):
     eng = get_engine(ctx.org_id)
-    if eng.bundle.get("is_empty"):
-        org = db.execute(select(Organization).where(Organization.id == ctx.org_id)).scalar_one_or_none()
-        if org is not None and org.industry:
-            eng.bundle["industry"] = org.industry
-    return eng.get_overview(active_model=model_name)
+    org = db.execute(select(Organization).where(Organization.id == ctx.org_id)).scalar_one_or_none()
+    if eng.bundle.get("is_empty") and org is not None and org.industry:
+        eng.bundle["industry"] = org.industry
+    ov = eng.get_overview(active_model=model_name)
+    # Explicit organization currency configuration takes priority over dataset inference
+    if org is not None and org.currency_code and org.currency_code in CURRENCY_CATALOG:
+        ov["currency"] = {"code": org.currency_code, "symbol": CURRENCY_CATALOG[org.currency_code]}
+        ov["currency_source"] = "organization_configured"
+    else:
+        ov["currency_source"] = "dataset_detected" if eng.bundle.get("currency") else "default"
+    return ov
 
 
 from backend.dataset_normalizer import merge_related_datasets
@@ -1023,11 +1053,23 @@ def create_campaign(
 # ==============================================================================
 # LANGGRAPH AGENTIC AI, HUMAN APPROVALS & CRM/n8n INTEGRATIONS
 # ==============================================================================
-def _serialize_workflow(w: WorkflowApproval) -> dict:
+def _serialize_workflow(w: WorkflowApproval, active_dataset_id: str = "") -> dict:
+    try:
+        payload = json.loads(w.n8n_payload_json or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    wf_ds_id = str(payload.get("dataset_id", ""))
+    score_type = str(payload.get("score_type", "ml_churn_probability"))
+    is_mock = w.status == "approved_simulated"
     return {
         "id": w.id,
         "customer_id": w.customer_id,
         "industry": w.industry,
+        "dataset_id": wf_ds_id,
+        "is_active_dataset": (not active_dataset_id) or (wf_ds_id == active_dataset_id),
+        "score_type": score_type,
+        "currency_symbol": str(payload.get("currency", "$")),
+        "is_mock_execution": is_mock,
         "risk_score_pct": round(w.risk_score * 100.0, 1),
         "clv_at_risk": round(w.clv_at_risk, 2),
         "segment_name": w.segment_name,
@@ -1035,12 +1077,15 @@ def _serialize_workflow(w: WorkflowApproval) -> dict:
         "recommended_strategy": w.recommended_strategy,
         "draft_subject": w.draft_subject,
         "draft_message": w.draft_message,
-        "n8n_payload": json.loads(w.n8n_payload_json),
+        "n8n_payload": payload,
         "agent_trace": json.loads(w.agent_trace_json or "[]"),
         "idempotency_key": w.idempotency_key,
         "execution_attempts": w.execution_attempts,
         "status": w.status,
         "outcome": w.outcome,
+        "outcome_evidence": payload.get("outcome_evidence"),
+        "outcome_source": payload.get("outcome_source"),
+        "outcome_date": payload.get("outcome_date"),
         "created_at": w.created_at.isoformat() if w.created_at else None,
         "updated_at": w.updated_at.isoformat() if w.updated_at else None,
     }
@@ -1048,29 +1093,38 @@ def _serialize_workflow(w: WorkflowApproval) -> dict:
 
 @api_router.get("/workflows")
 def list_workflows(
+    include_archived: bool = Query(False),
     ctx: TenantContext = Depends(get_current_context),
     db: Session = Depends(get_db),
 ):
+    eng = get_engine(ctx.org_id)
+    active_ds_id = str((eng.bundle.get("dataset_profile") or {}).get("dataset_id", ""))
     rows = (
         db.execute(
             select(WorkflowApproval)
             .where(WorkflowApproval.org_id == ctx.org_id)
             .order_by(desc(WorkflowApproval.id))
-            .limit(30)
+            .limit(50)
         )
         .scalars()
         .all()
     )
-    items = [_serialize_workflow(w) for w in rows]
-    retained = sum(1 for w in rows if w.outcome == "retained")
-    churned = sum(1 for w in rows if w.outcome == "churned")
-    approved = sum(1 for w in rows if w.status == "approved_executed")
-    pending = sum(1 for w in rows if w.status == "pending_approval")
+    all_items = [_serialize_workflow(w, active_ds_id) for w in rows]
+    items = all_items if include_archived else [it for it in all_items if it["is_active_dataset"]]
+    retained = sum(1 for it in items if it["outcome"] == "retained")
+    churned = sum(1 for it in items if it["outcome"] == "churned")
+    approved_real = sum(1 for it in items if it["status"] == "approved_executed")
+    approved_sim = sum(1 for it in items if it["status"] == "approved_simulated")
+    pending = sum(1 for it in items if it["status"] == "pending_approval")
     return {
+        "active_dataset_id": active_ds_id,
+        "archived_count": len(all_items) - len([it for it in all_items if it["is_active_dataset"]]),
         "stats": {
-            "total": len(rows),
+            "total": len(items),
             "pending_approval": pending,
-            "approved_executed": approved,
+            "approved_executed": approved_real + approved_sim,
+            "approved_real_dispatched": approved_real,
+            "approved_mock_simulated": approved_sim,
             "retained_outcomes": retained,
             "churned_outcomes": churned,
             "retention_success_rate_pct": round((retained / max(1, retained + churned)) * 100.0, 1),
@@ -1088,32 +1142,68 @@ def generate_workflow_for_customer(
     engine = get_engine(ctx.org_id)
     rec = engine.get_customer_record(customer_id)
     if rec is None:
-        raise HTTPException(status_code=404, detail=f"Customer '{customer_id}' not found in organization cohort.")
+        raise HTTPException(
+            status_code=404,
+            detail=f"Customer '{customer_id}' not found in the active dataset for this organization.",
+        )
 
     raw_attrs = rec.get("raw_attributes") or {}
-    if engine.feature_groups and all(c in rec["raw_row"].index for c in FEATURES):
+    industry = engine.bundle.get("industry", "Unknown")
+    prof = engine.bundle.get("dataset_profile") or {}
+    dataset_id = str(prof.get("dataset_id", ""))
+    org_rec = db.execute(select(Organization).where(Organization.id == ctx.org_id)).scalar_one_or_none()
+    if org_rec is not None and org_rec.currency_code and org_rec.currency_code in CURRENCY_CATALOG:
+        currency_sym = CURRENCY_CATALOG[org_rec.currency_code]
+    else:
+        currency_sym = str((engine.bundle.get("currency") or {}).get("symbol", "$"))
+    has_gt = bool(engine.bundle.get("has_ground_truth", False))
+    canonical_map = {k: v.get("source_column", "") for k, v in (prof.get("feature_mapping") or {}).items()}
+
+    # Ground explanations strictly in features that actually exist in the active dataset
+    is_full_telco_schema = (
+        industry == "Telecom"
+        and has_gt
+        and engine.feature_groups
+        and all(c in rec["raw_row"].index for c in FEATURES)
+    )
+    if is_full_telco_schema:
         df_one = engineer_features(pd.DataFrame([rec["raw_row"].to_dict()]))
         X_trans = engine.bundle["preprocessor"].transform(df_one[FEATURES])
         active_model = engine._resolve_model_name(None)
         drivers, _ = engine._compute_shap_contributions(active_model, df_one.iloc[0], X_trans)
         top_driver_texts = [f"{d.label}: {d.value}" for d in drivers[:3]]
     else:
-        top_driver_texts = [f"{k}: {v}" for k, v in list(raw_attrs.items())[:4] if v is not None]
+        # Prefer mapped canonical attributes present in raw_attrs (no telecom labels ever)
+        priority_keys = [
+            canonical_map.get("recency_days"),
+            canonical_map.get("monetary_total"),
+            canonical_map.get("frequency_orders"),
+            canonical_map.get("engagement_rate"),
+            canonical_map.get("tier_or_contract"),
+            canonical_map.get("category_preference"),
+        ]
+        top_driver_texts = []
+        for k in priority_keys:
+            if k and k in raw_attrs and raw_attrs[k] not in (None, "", "nan"):
+                label = k.replace("_", " ").title()
+                top_driver_texts.append(f"{label}: {raw_attrs[k]}")
+        if not top_driver_texts:
+            top_driver_texts = [
+                f"{k.replace('_', ' ').title()}: {v}"
+                for k, v in list(raw_attrs.items())[:4]
+                if v not in (None, "", "nan")
+            ]
 
-    industry = engine.bundle.get("industry", "Telecom")
-    dataset_id = (engine.bundle.get("dataset_profile") or {}).get("dataset_id", "")
-    currency_sym = (engine.bundle.get("currency") or {}).get("symbol", "$")
-    prof = engine.bundle.get("dataset_profile") or {}
     agent_out = run_retention_agent_workflow(
         rec,
         industry=industry,
-        top_drivers=top_driver_texts,
+        top_drivers=top_driver_texts[:4],
         org_id=ctx.org_id,
         dataset_id=dataset_id,
         currency_symbol=currency_sym,
-        has_ground_truth=bool(engine.bundle.get("has_ground_truth", True)),
+        has_ground_truth=has_gt,
         dataset_schema=prof.get("detected_columns", list(raw_attrs.keys())[:30]),
-        canonical_mappings={k: v.get("source_column", "") for k, v in (prof.get("feature_mapping") or {}).items()},
+        canonical_mappings=canonical_map,
         available_capabilities=prof.get("available_capabilities", []),
     )
 
@@ -1122,7 +1212,7 @@ def generate_workflow_for_customer(
         customer_id=rec["customerID"],
         industry=industry,
         risk_score=rec["churn_probability"],
-        clv_at_risk=rec["revenue_at_risk"],
+        clv_at_risk=rec["revenue_at_risk"] if has_gt else 0.0,
         segment_name=rec["segment_name"],
         risk_summary=agent_out["risk_summary"],
         recommended_strategy=agent_out["recommended_strategy"],
@@ -1137,8 +1227,16 @@ def generate_workflow_for_customer(
     db.add(wf)
     db.commit()
     db.refresh(wf)
-    record_audit_log(db, ctx.org_id, ctx.user_id, "workflow.generate", "workflow", str(wf.id), {"customer_id": customer_id})
-    return _serialize_workflow(wf)
+    record_audit_log(
+        db,
+        ctx.org_id,
+        ctx.user_id,
+        "workflow.generate",
+        "workflow",
+        str(wf.id),
+        {"customer_id": rec["customerID"], "dataset_id": dataset_id, "industry": industry},
+    )
+    return _serialize_workflow(wf, dataset_id)
 
 
 @api_router.post("/workflows/{workflow_id}/decision")
@@ -1164,7 +1262,6 @@ def decide_workflow(
 
     integrations_out = []
     if req.decision == "approve":
-        wf.status = "approved_executed"
         wf.approved_by_user_id = ctx.user_id
         wf.execution_attempts = wf.execution_attempts + 1
         integrations_out = integration_dispatcher.dispatch_approved_workflow(
@@ -1176,6 +1273,9 @@ def decide_workflow(
             email_subject=wf.draft_subject,
             email_body=wf.draft_message,
         )
+        statuses = {str(ev.get("status", "")) for ev in integrations_out}
+        has_real_dispatch = bool(statuses & {"dispatched", "delivered", "sent"})
+        wf.status = "approved_executed" if has_real_dispatch else "approved_simulated"
         n8n_delivery = integrations_out[0]["status"] if integrations_out else "mock_executed"
     else:
         wf.status = "rejected"
@@ -1190,9 +1290,11 @@ def decide_workflow(
         f"workflow.{req.decision}",
         "workflow",
         str(wf.id),
-        {"status": wf.status},
+        {"status": wf.status, "delivery_status": n8n_delivery},
     )
-    res = _serialize_workflow(wf)
+    eng = get_engine(ctx.org_id)
+    active_ds_id = str((eng.bundle.get("dataset_profile") or {}).get("dataset_id", ""))
+    res = _serialize_workflow(wf, active_ds_id)
     res["n8n_delivery"] = n8n_delivery
     res["integrations"] = integrations_out
     return res
@@ -1213,10 +1315,22 @@ def update_workflow_outcome(
     ).scalar_one_or_none()
     if wf is None:
         raise HTTPException(status_code=404, detail="Workflow not found.")
+    from datetime import datetime, timezone
+
+    try:
+        payload = json.loads(wf.n8n_payload_json or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    payload["outcome_evidence"] = (req.outcome_evidence or "").strip() or "No evidence note attached"
+    payload["outcome_source"] = (req.outcome_source or "").strip() or "manual_manager_verification"
+    payload["outcome_date"] = datetime.now(timezone.utc).isoformat()
+    wf.n8n_payload_json = json.dumps(payload, indent=2)
     wf.outcome = req.outcome
     db.commit()
     db.refresh(wf)
-    return _serialize_workflow(wf)
+    eng = get_engine(ctx.org_id)
+    active_ds_id = str((eng.bundle.get("dataset_profile") or {}).get("dataset_id", ""))
+    return _serialize_workflow(wf, active_ds_id)
 
 
 @api_router.get("/integrations/events")

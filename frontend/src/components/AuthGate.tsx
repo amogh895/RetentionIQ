@@ -19,6 +19,7 @@ export default function AuthGate({ onAuthenticated, sessionMessage }: Props) {
   const [fullName, setFullName] = useState('');
   const [orgName, setOrgName] = useState('');
   const [industry, setIndustry] = useState('Telecom');
+  const [currencyCode, setCurrencyCode] = useState('INR');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -37,6 +38,7 @@ export default function AuthGate({ onAuthenticated, sessionMessage }: Props) {
               full_name: fullName,
               organization_name: orgName,
               industry,
+              currency_code: currencyCode,
             });
       setStoredToken(res.access_token);
       onAuthenticated(res.user);
@@ -170,6 +172,26 @@ export default function AuthGate({ onAuthenticated, sessionMessage }: Props) {
                     <option value="EdTech">EdTech</option>
                   </select>
                 </div>
+              </div>
+              <div>
+                <label className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">
+                  Organization Currency
+                </label>
+                <select
+                  value={currencyCode}
+                  onChange={(e) => setCurrencyCode(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                >
+                  <option value="INR">INR (₹) — Indian Rupee</option>
+                  <option value="USD">USD ($) — US Dollar</option>
+                  <option value="EUR">EUR (€) — Euro</option>
+                  <option value="GBP">GBP (£) — British Pound</option>
+                  <option value="AUD">AUD (A$) — Australian Dollar</option>
+                  <option value="CAD">CAD (C$) — Canadian Dollar</option>
+                  <option value="SGD">SGD (S$) — Singapore Dollar</option>
+                  <option value="AED">AED — UAE Dirham</option>
+                  <option value="JPY">JPY (¥) — Japanese Yen</option>
+                </select>
               </div>
             </>
           )}

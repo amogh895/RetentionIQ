@@ -31,6 +31,7 @@ class Organization(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False, default="Enterprise Workspace")
     slug: Mapped[str] = mapped_column(String(120), nullable=False, unique=True, index=True)
     industry: Mapped[str] = mapped_column(String(50), nullable=False, default="Telecom")
+    currency_code: Mapped[str | None] = mapped_column(String(8), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     memberships: Mapped[List["OrganizationMembership"]] = relationship(

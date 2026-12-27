@@ -348,6 +348,11 @@ export interface WorkflowItem {
   id: number;
   customer_id: string;
   industry: string;
+  dataset_id?: string;
+  is_active_dataset?: boolean;
+  score_type?: string;
+  currency_symbol?: string;
+  is_mock_execution?: boolean;
   risk_score_pct: number;
   clv_at_risk: number;
   segment_name: string;
@@ -356,8 +361,11 @@ export interface WorkflowItem {
   draft_subject: string;
   draft_message: string;
   n8n_payload: Record<string, unknown>;
-  status: 'pending_approval' | 'approved_executed' | 'rejected';
+  status: 'pending_approval' | 'approved_executed' | 'approved_simulated' | 'rejected';
   outcome: 'pending' | 'retained' | 'churned';
+  outcome_evidence?: string | null;
+  outcome_source?: string | null;
+  outcome_date?: string | null;
   agent_trace?: string[];
   n8n_delivery?: string;
 }

@@ -107,6 +107,8 @@ class WorkflowDecisionRequest(BaseModel):
 
 class WorkflowOutcomeRequest(BaseModel):
     outcome: Literal["retained", "churned"]
+    outcome_evidence: Optional[str] = Field(default=None, max_length=500)
+    outcome_source: Optional[str] = Field(default=None, max_length=120)
 
 
 class SampleDatasetRequest(BaseModel):
@@ -129,6 +131,11 @@ class RegisterRequest(BaseModel):
     full_name: str = Field(min_length=2, max_length=120)
     organization_name: str = Field(min_length=2, max_length=120)
     industry: Literal["Telecom", "SaaS", "E-commerce", "Banking", "EdTech"] = "Telecom"
+    currency_code: Optional[Literal["USD", "INR", "EUR", "GBP", "AUD", "CAD", "SGD", "AED", "JPY"]] = None
+
+
+class OrgCurrencyUpdateRequest(BaseModel):
+    currency_code: Literal["USD", "INR", "EUR", "GBP", "AUD", "CAD", "SGD", "AED", "JPY"]
 
 
 class LoginRequest(BaseModel):

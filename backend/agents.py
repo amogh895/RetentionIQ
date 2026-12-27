@@ -119,18 +119,28 @@ def _retention_strategy_node(state: RetentionAgentState) -> RetentionAgentState:
 
     actions: List[str] = []
     if industry == "E-commerce":
-        cat = sanitize_untrusted_text(raw.get("preferred_category", ""), 40)
-        tier = sanitize_untrusted_text(raw.get("membership_type", raw.get("Contract", "")), 40)
+        cat_raw = raw.get("preferred_category", "")
+        cat = sanitize_untrusted_text(cat_raw, 40) if cat_raw not in (None, "", "None", "nan") else ""
+        tier_raw = raw.get("membership_type", "")
+        tier = sanitize_untrusted_text(tier_raw, 40) if tier_raw not in (None, "", "None", "nan") else ""
         days_idle = raw.get("days_since_last_purchase")
         cart_ab = raw.get("cart_abandonment_rate")
-        if days_idle is not None and float(days_idle) >= 45:
-            actions.append(f"Launch win-back reactivation offer ({sym}250 loyalty voucher) after {int(float(days_idle))} days idle")
-        if cart_ab is not None and float(cart_ab) >= 0.30:
-            actions.append("Trigger cart-recovery reminder with free express shipping")
+        if days_idle is not None:
+            try:
+                if float(days_idle) >= 45:
+                    actions.append(f"Consider a win-back offer ({sym}250 loyalty voucher) after {int(float(days_idle))} days since last purchase")
+            except (ValueError, TypeError):
+                pass
+        if cart_ab is not None:
+            try:
+                if float(cart_ab) > 0.30:
+                    actions.append("Consider a gentle checkout-reminder email (only if an active cart exists)")
+            except (ValueError, TypeError):
+                pass
         if cat:
-            actions.append(f"Send personalized {cat} collection recommendations")
+            actions.append(f"Consider a personalized {cat} collection promotion (based on uploaded category preference)")
         if tier:
-            actions.append(f"Offer {tier} tier upgrade perk on next order")
+            actions.append(f"Review loyalty benefits appropriate for {tier} membership tier")
     elif industry == "EdTech":
         actions.append("Send personalized learning-path milestone reminder and mentor check-in")
         actions.append("Offer flexible study-schedule support or course-completion incentive")
@@ -140,13 +150,18 @@ def _retention_strategy_node(state: RetentionAgentState) -> RetentionAgentState:
     elif industry == "SaaS":
         actions.append("Schedule Customer Success workflow adoption review and annual seat-lock discount")
     else:
-        contract = sanitize_untrusted_text(raw.get("Contract", ""), 40)
-        payment = sanitize_untrusted_text(raw.get("PaymentMethod", ""), 40)
-        if contract == "Month-to-month":
-            actions.append("Offer a 15% loyalty discount to upgrade to an annual commitment plan")
-        if payment == "Electronic check":
-            actions.append(f"Provide a {sym}10 credit to enroll in automatic autopay")
-        if raw.get("OnlineSecurity") == "No" or raw.get("TechSupport") == "No":
+        schema_set = set(state.get("dataset_schema") or raw.keys())
+        if "Contract" in schema_set:
+            contract = sanitize_untrusted_text(raw.get("Contract", ""), 40)
+            if contract == "Month-to-month":
+                actions.append("Offer a 15% loyalty discount to upgrade to an annual commitment plan")
+        if "PaymentMethod" in schema_set:
+            payment = sanitize_untrusted_text(raw.get("PaymentMethod", ""), 40)
+            if payment == "Electronic check":
+                actions.append(f"Provide a {sym}10 credit to enroll in automatic autopay")
+        if ("OnlineSecurity" in schema_set and raw.get("OnlineSecurity") == "No") or (
+            "TechSupport" in schema_set and raw.get("TechSupport") == "No"
+        ):
             actions.append("Grant 3 complimentary months of Priority Support & Security add-ons")
 
     if not actions:
@@ -175,13 +190,23 @@ def _communication_node(state: RetentionAgentState) -> RetentionAgentState:
     strategy = state.get("recommended_strategy", "")
 
     if industry == "E-commerce":
-        cat = sanitize_untrusted_text(raw.get("preferred_category", "your favorite styles"), 40)
-        subject = f"A special offer on {cat} waiting for you ({cid})"
+        cat_raw = raw.get("preferred_category", "")
+        cat = sanitize_untrusted_text(cat_raw, 40) if cat_raw not in (None, "", "None", "nan") else ""
+        subject = (
+            f"A personalized {cat} offer waiting for you ({cid})"
+            if cat
+            else f"An exclusive loyalty offer for your account ({cid})"
+        )
+        pref_line = (
+            f"Based on your recorded interest in {cat}, we've selected a tailored promotion for you.\n\n"
+            if cat
+            else "Thank you for being a valued customer — we've reserved a tailored loyalty benefit for you.\n\n"
+        )
         body = (
             f"{greeting}\n\n"
             f"We appreciate having you shop with us (Account {cid}). "
-            f"Based on your interest in {cat}, we've reserved an exclusive loyalty reward for your next order.\n\n"
-            f"Recommended offer: {strategy}\n\n"
+            f"{pref_line}"
+            f"Proposed next step: {strategy}\n\n"
             f"Warm regards,\nCustomer Experience Team"
         )
     elif industry == "EdTech":
@@ -232,7 +257,9 @@ def _workflow_prep_node(state: RetentionAgentState) -> RetentionAgentState:
         "human_approval_required": True,
     }
     trace = list(state.get("agent_trace", []))
-    trace.append("Workflow Agent: Packaged idempotent n8n/CRM payload and queued for Human-in-the-Loop approval.")
+    trace.append(
+        "Workflow Agent: Prepared idempotent payload. Human approval required before any external dispatch."
+    )
     return {
         "n8n_payload_json": json.dumps(payload, indent=2),
         "idempotency_key": idempotency_key,
