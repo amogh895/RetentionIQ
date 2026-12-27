@@ -11,7 +11,13 @@ from backend.config import ARTIFACTS_DIR
 
 ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_SQLITE_URL = f"sqlite:///{(ARTIFACTS_DIR / 'retentioniq_enterprise.db').as_posix()}"
-DATABASE_URL = os.getenv("DATABASE_URL", DEFAULT_SQLITE_URL)
+_RAW_DB_URL = os.getenv("DATABASE_URL", DEFAULT_SQLITE_URL).strip()
+if _RAW_DB_URL.startswith("postgres://"):
+    DATABASE_URL = _RAW_DB_URL.replace("postgres://", "postgresql+psycopg2://", 1)
+elif _RAW_DB_URL.startswith("postgresql://") and "+psycopg" not in _RAW_DB_URL:
+    DATABASE_URL = _RAW_DB_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
+else:
+    DATABASE_URL = _RAW_DB_URL
 
 IS_SQLITE = DATABASE_URL.startswith("sqlite")
 connect_args = {"check_same_thread": False} if IS_SQLITE else {}
