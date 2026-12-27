@@ -1,3 +1,13 @@
+---
+title: RetentionIQ
+emoji: 📊
+colorFrom: indigo
+colorTo: purple
+sdk: docker
+app_port: 8000
+pinned: false
+---
+
 # RetentionIQ — Enterprise AI-Powered Customer Retention & Intelligence Platform
 
 RetentionIQ is a multi-tenant, full-stack AI-powered Customer Retention & Intelligence Platform that combines **Supervised Machine Learning**, **Deep Learning (PyTorch TabularResNet & Autoencoder)**, **Unsupervised Learning (K-Means, PCA, Isolation Forest)**, **Explainable AI (SHAP & Integrated Gradients)**, **Survival Analysis & CLV Intelligence**, **T-Learner Uplift Modelling**, and **LangGraph Agentic Automation** behind a unified Next.js 15 business dashboard and FastAPI backend.
